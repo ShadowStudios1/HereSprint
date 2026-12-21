@@ -30,13 +30,7 @@ export function Models({ entries, models, jobs, loading, refresh, act, install, 
         </button>)}
     </div>
     {tab === 'online' && <Discovery act={act} install={install} select={select} models={models} status={status} />}
-    {tab === 'fit' && <>
-      <div className="section-label"><span><Cpu size={17} /> Matched to your hardware</span>
-        <button className="text-btn" onClick={refresh} disabled={loading}><Repeat size={15} /> {loading ? 'Checking…' : 'Check again'}</button></div>
-      <div className="model-list">{entries.map(entry => <ModelRow key={entry.model.id} entry={entry} status={status(entry.model.id)}
-        onInstall={() => install([entry.model.id])} onSource={() => act(() => call('open', { url: destination(entry.model.repository) }))} />)}</div>
-      {!entries.length && <div className="blank-row"><Spin /> Checking this PC…</div>}
-    </>}
+    {tab === 'fit' && <Recommended entries={entries} status={status} install={install} act={act} refresh={refresh} loading={loading} />}
     {tab === 'local' && (models.length ? <div className="model-list">{models.map(model =>
       <div className="model-row" key={model.id}><span className="model-glyph mint"><Lightning size={20} /></span>
         <div className="model-desc"><strong>{model.name}</strong>
@@ -45,6 +39,42 @@ export function Models({ entries, models, jobs, loading, refresh, act, install, 
         <Tool icon={Trash} label={'Remove ' + model.name} onClick={() => remove(model)} /></div>)}</div> :
       <Empty icon={Stack} title="No models installed" text="Choose a GGUF file from Hugging Face or import a model you already have." />)}
   </div></Transition>;
+}
+
+function Recommended({ entries, status, install, act, refresh, loading }) {
+  const [latest, setLatest] = useState({ loading: true, rows: [], error: '' });
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let active = true;
+    setLatest(value => ({ ...value, loading: true, error: '' }));
+    call('catalog.live').then(rows => {
+      if (active) setLatest({ loading: false, rows, error: '' });
+    }).catch(error => {
+      if (active) setLatest({ loading: false, rows: [], error: error.message });
+    });
+    return () => { active = false; };
+  }, [attempt]);
+  const row = entry => <ModelRow key={entry.model.id} entry={entry} status={status(entry.model.id)}
+    onInstall={() => install([entry.model.id])} onSource={() => act(() => call('open', { url: destination(entry.model.repository) }))} />;
+  const ranked = [...entries].sort((a, b) => Number(a.fit.tier === 'blocked' || a.fit.tier === 'tight') -
+    Number(b.fit.tier === 'blocked' || b.fit.tier === 'tight'));
+  const fresh = latest.rows.filter(entry => !entries.some(known => known.model.id === entry.model.id));
+  const freshStandard = fresh.filter(entry => entry.model.kind !== 'community');
+  return <>
+    <div className="section-label"><span><Cpu size={17} /> Matched to your hardware</span>
+      <button className="text-btn" onClick={async () => { await refresh(); setAttempt(value => value + 1); }} disabled={loading || latest.loading}>
+        <Repeat size={15} /> Refresh recommendations
+      </button></div>
+    <div className="model-list">{ranked.filter(entry => entry.model.kind !== 'community').map(row)}</div>
+    <div className="section-label"><h2>Uncensored models</h2></div>
+    <div className="model-list">{[...ranked.filter(entry => entry.model.kind === 'community'),
+      ...fresh.filter(entry => entry.model.kind === 'community')].map(row)}</div>
+    <div className="section-label"><h2>Recently updated standard models</h2></div>
+    {latest.loading ? <div className="blank-row" role="status"><Spin /> Checking recent GGUF files for this PC…</div> :
+      latest.error ? <p className="subtle" role="status">{latest.error} The catalog above is still available.</p> :
+      !freshStandard.length ? <p className="subtle">No additional matching standard files were found in the latest results.</p> :
+      <div className="model-list">{freshStandard.map(row)}</div>}
+  </>;
 }
 
 function Discovery({ act, install, select, models, status }) {

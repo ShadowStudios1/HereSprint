@@ -13,11 +13,13 @@ namespace HereSprint;
 
 internal sealed class Inference(HardwareProbe probe, Storage store, Action<string, object> emit) : IDisposable
 {
-    private sealed class Worker(Process process, HttpClient client, ConcurrentQueue<string> tail) : IDisposable
+    private sealed class Worker(Process process, HttpClient client, ConcurrentQueue<string> tail,
+        ConcurrentQueue<string> placement) : IDisposable
     {
         public Process Process { get; } = process;
         public HttpClient Client { get; } = client;
         public string Log => string.Join(Environment.NewLine, tail);
+        public string Placement => string.Join(Environment.NewLine, placement);
         public void Dispose()
         {
             Client.Dispose();
@@ -29,6 +31,7 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
     private readonly SemaphoreSlim _gate = new(1, 1);
     private Worker? _worker;
     private ModelFile? _selected;
+    private (string Backend, string Devices, string Performance, int Context, bool PromptLookup)? _settings;
     private readonly object _cancelLock = new();
     private CancellationTokenSource? _current;
     public ActiveModel? Active { get; private set; }
@@ -87,19 +90,27 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
             "--model", model.Path!, "--host", "127.0.0.1", "--port", port.ToString(), "--no-webui",
             "--parallel", "1", "--ctx-size", plan.Context.ToString(), "--threads", plan.Threads.ToString(),
             "--threads-batch", plan.Threads.ToString(), "--batch-size", plan.Batch.ToString(), "--ubatch-size", Math.Min(plan.Batch, 256).ToString(),
-            "--fit", "on", "--fit-target", plan.LowMemory ? "1200" : "800", "--fit-ctx", "512",
-            "--flash-attn", "auto", "--device", plan.Device
+            "--fit", "on", "--fit-target", plan.ReserveMiB.ToString(), "--fit-ctx", "512",
+            "--flash-attn", "auto", "--device", plan.Device, "--offline"
         };
         if (plan.Backend == "cpu") args.AddRange(["--n-gpu-layers", "0"]);
+        if (plan.Speculative) args.AddRange(["--spec-type", "ngram-simple"]);
         if (plan.Backend != "cpu" && plan.Device.Contains(',')) args.AddRange(["--split-mode", "layer"]);
         var process = CreateProcess(exe, args);
         process.StartInfo.Environment["LLAMA_API_KEY"] = key;
         var queue = new ConcurrentQueue<string>();
+        var placement = new ConcurrentQueue<string>();
         void Capture(object sender, DataReceivedEventArgs eventArgs)
         {
             if (string.IsNullOrWhiteSpace(eventArgs.Data)) return;
             queue.Enqueue(eventArgs.Data);
             while (queue.Count > 60) queue.TryDequeue(out _);
+            if (eventArgs.Data.Contains("offload", StringComparison.OrdinalIgnoreCase) ||
+                eventArgs.Data.Contains("n_ctx_per_seq", StringComparison.Ordinal))
+            {
+                placement.Enqueue(eventArgs.Data);
+                while (placement.Count > 32) placement.TryDequeue(out _);
+            }
         }
         process.OutputDataReceived += Capture;
         process.ErrorDataReceived += Capture;
@@ -109,7 +120,7 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
             Timeout = Timeout.InfiniteTimeSpan
         };
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", key);
-        var worker = new Worker(process, client, queue);
+        var worker = new Worker(process, client, queue, placement);
         try
         {
             process.Start();
@@ -164,11 +175,14 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
     private async Task<ActiveModel> LoadInternalAsync(ModelFile model, Preferences prefs, CancellationToken cancel)
     {
         if (model.Path is null || !File.Exists(model.Path)) throw new UserError("Install or import this model first.");
-        if (_worker is not null && !_worker.Process.HasExited && _selected?.Id == model.Id && Active is not null) return Active;
+        var settings = (prefs.Backend, prefs.Devices, prefs.Performance, prefs.Context, prefs.PromptLookup);
+        if (_worker is not null && !_worker.Process.HasExited && _selected?.Id == model.Id && _settings == settings && Active is not null)
+            return Active;
         Clear();
         var hardware = await probe.ReadAsync(cancel);
         var plans = HardwareProbe.Plans(hardware, model, prefs);
-        if (prefs.Backend == "auto" && string.IsNullOrEmpty(prefs.Devices) &&
+        if (prefs.Backend == "auto" && prefs.Performance != "performance" && model.Bytes <= 950 * HardwareProbe.MiB &&
+            string.IsNullOrEmpty(prefs.Devices) &&
             store.Get<BenchmarkRecord>("tuning:v1:" + model.Id) is { } measured &&
             measured.Hardware == Benchmark.Fingerprint(hardware))
         {
@@ -193,10 +207,11 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
                 var timer = Stopwatch.StartNew();
                 _worker = await StartAsync(model, plan, cancel);
                 _selected = model;
+                _settings = settings;
                 int actual = plan.Context;
-                var match = Regex.Match(_worker.Log, @"n_ctx_per_seq\s*=\s*(\d+)");
+                var match = Regex.Match(_worker.Placement, @"n_ctx_per_seq\s*=\s*(\d+)");
                 if (match.Success && int.TryParse(match.Groups[1].Value, out int parsed) && parsed > 0) actual = parsed;
-                var layers = Regex.Match(_worker.Log, @"offloaded\s+(\d+)/(\d+)\s+layers");
+                var layers = Regex.Match(_worker.Placement, @"offloaded\s+(\d+)\s*/\s*(\d+)\s+layers", RegexOptions.IgnoreCase);
                 Active = new(model.Id, model.Name, plan.Backend, plan.Device, actual, plan.Threads,
                     timer.Elapsed.TotalSeconds, reasons.Count > 0, reasons.LastOrDefault(),
                     layers.Success ? int.Parse(layers.Groups[1].Value) : null,
@@ -261,7 +276,7 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
         try { return Last = await GenerateAsync(_worker!, active, prefs, system, history, input, Write, cancel); }
         catch (Exception e) when (!wrote && !cancel.IsCancellationRequested && e is HttpRequestException or IOException)
         {
-            var retry = prefs with { Context = Math.Min(active.Context, 1024), Backend = active.Backend, Devices = "" };
+            var retry = prefs with { Context = Math.Min(active.Context, 1024), Backend = active.Backend, Performance = "balanced" };
             Clear();
             emit("stage", new { text = "The engine stopped. Recovering with a lighter runtime." });
             active = await LoadInternalAsync(model, retry, cancel);
@@ -276,6 +291,7 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
         Turn[] history, string input, Action<string> delta, CancellationToken cancel)
     {
         using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        var watch = Stopwatch.StartNew();
         bounded.CancelAfter(TimeSpan.FromMinutes(12));
         cancel = bounded.Token;
         int max = Math.Clamp(Math.Min(prefs.MaxTokens, active.Context / 2), 32, 8192);
@@ -304,7 +320,6 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
                 chat_template_kwargs = Template, timings_per_token = true, cache_prompt = true
             }, options: Json.Web)
         };
-        var watch = Stopwatch.StartNew();
         using var response = await worker.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel);
         if (!response.IsSuccessStatusCode)
         {
@@ -313,6 +328,8 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
         }
         using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(cancel));
         var answer = new StringBuilder();
+        var chunks = new StringBuilder();
+        long lastUpdate = 0;
         double promptRate = 0, outputRate = 0, first = 0;
         int generated = 0, promptTokens = 0;
         bool done = false;
@@ -333,21 +350,28 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
             {
                 outputRate = Number(timing, "predicted_per_second", outputRate);
                 promptRate = Number(timing, "prompt_per_second", promptRate);
-                generated = (int)Number(timing, "predicted_n", generated);
-                promptTokens = (int)Number(timing, "prompt_n", promptTokens);
+                generated = Math.Max(generated, (int)Number(timing, "predicted_n", 0));
+                promptTokens = Math.Max(promptTokens, (int)Number(timing, "prompt_n", 0));
             }
             if (!root.TryGetProperty("choices", out var choices) || choices.GetArrayLength() == 0) continue;
             if (!choices[0].TryGetProperty("delta", out var value) || !value.TryGetProperty("content", out var content)
                 || content.ValueKind != JsonValueKind.String || content.GetString() is not { Length: > 0 } chunk) continue;
             if (first == 0) first = watch.Elapsed.TotalSeconds;
             answer.Append(chunk);
-            delta(chunk);
+            chunks.Append(chunk);
+            if (lastUpdate == 0 || watch.ElapsedMilliseconds - lastUpdate >= 55)
+            {
+                delta(chunks.ToString());
+                chunks.Clear();
+                lastUpdate = Math.Max(1, watch.ElapsedMilliseconds);
+            }
         }
+        if (chunks.Length > 0) delta(chunks.ToString());
         if (!done) throw new IOException("The model connection closed unexpectedly.");
         if (answer.Length == 0) throw new UserError("The model returned no visible reply. Try another prompt or increase the reply length.");
         if (outputRate <= 0 && generated > 0 && watch.Elapsed.TotalSeconds > first)
             outputRate = generated / Math.Max(0.01, watch.Elapsed.TotalSeconds - first);
-        return new(answer.ToString(), outputRate, promptRate, generated, promptTokens, first);
+        return new(answer.ToString(), outputRate, promptRate, generated, promptTokens, first, watch.Elapsed.TotalSeconds);
     }
 
     private static double Number(JsonElement row, string name, double fallback) =>

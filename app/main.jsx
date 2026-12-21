@@ -1,7 +1,7 @@
 import { createRoot } from 'react-dom/client';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
-import { ArrowRight, ArrowUp, BookmarkSimple, ChatCircleDots, Copy,
+import { ArrowDown, ArrowRight, ArrowUp, BookmarkSimple, ChatCircleDots, Copy,
   DownloadSimple, Export, FolderOpen, Gauge, GitBranch, HardDrive, Lightning, List,
   Note, PencilSimple, Plus, Repeat, SealCheck, SlidersHorizontal, Sparkle, Square, Stack,
   Trash, UserCircle, WarningCircle, X } from '@phosphor-icons/react';
@@ -41,6 +41,7 @@ function App() {
   const [messages, setMessages] = useState([]);
   const [draft, setDraft] = useState('');
   const [pending, setPending] = useState(null);
+  const [followReply, setFollowReply] = useState(false);
   const [stage, setStage] = useState('');
   const [notice, setNotice] = useState(null);
   const [sidebar, setSidebar] = useState(true);
@@ -145,9 +146,8 @@ function App() {
 
   useEffect(() => {
     const box = visible.current;
-    if (!box) return;
-    if (pending || box.scrollHeight - box.scrollTop - box.clientHeight < 180) box.scrollTop = box.scrollHeight;
-  }, [messages, pending]);
+    if (followReply && box) box.scrollTop = box.scrollHeight;
+  }, [messages, pending, followReply]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = prefs?.theme || 'dark';
@@ -195,6 +195,7 @@ function App() {
     const text = draft.trim();
     if (!text || !model || pending) return;
     setDraft('');
+    setFollowReply(false);
     await act(async () => {
       const id = chatId || (await newChat()).id;
       setPending({ id, text, reply: '' });
@@ -310,7 +311,10 @@ function App() {
             </div>
           </header>
           {page === 'chat' && <section className="chat-surface" aria-label="Conversation">
-            <div className="chat-scroll" ref={visible}>
+            <div className="chat-scroll" ref={visible} onScroll={event => {
+              const box = event.currentTarget;
+              if (followReply && box.scrollHeight - box.scrollTop - box.clientHeight > 48) setFollowReply(false);
+            }}>
               {messages.length === 0 && pending?.id !== chatId ? <Transition className="chat-hero">
                 <div className="chat-identity">{character ? <CharacterBadge character={character} className="character-hero-avatar" /> : <Mark />}
                   <span className="orbit" aria-hidden="true" /></div>
@@ -328,6 +332,13 @@ function App() {
               </div>}
             </div>
             <div className="composer-wrap">
+              {(messages.length > 0 || pending?.id === chatId) && <div className="chat-follow">
+                <button className="soft" type="button" onClick={() => {
+                  const box = visible.current;
+                  if (box) box.scrollTop = box.scrollHeight;
+                  setFollowReply(Boolean(pending));
+                }}><ArrowDown size={15} /> {followReply && pending ? 'Following reply' : 'Jump to latest'}</button>
+              </div>}
               <form className="composer" onSubmit={send}>
                 <textarea ref={composer} aria-label="Message" placeholder={model ? 'Message ' + (character?.name || 'HereSprint') : 'Install a model to start chatting'}
                   value={draft} onChange={event => setDraft(event.target.value)} disabled={!model || working}
@@ -348,8 +359,7 @@ function App() {
                       disabled={!draft.trim() || !model || working}><ArrowUp weight="bold" size={20} /></button>}
                 </div>
               </form>
-              <span className="composer-note">{state.last?.tokensPerSecond > 0 && !pending
-                ? state.last.tokensPerSecond.toFixed(1) + ' tokens/s in the last reply' : 'Your chats stay on this PC.'}</span>
+              <span className="composer-note">Your chats stay on this PC.</span>
             </div>
           </section>}
           {page === 'models' && <Models entries={catalog} models={installed} jobs={state.jobs} loading={checking} refresh={refreshHardware}
@@ -397,6 +407,13 @@ function App() {
   </MotionConfig>;
 }
 
+const MarkdownReply = memo(function MarkdownReply({ text }) {
+  return <Markdown skipHtml remarkPlugins={[remarkGfm]} components={{
+    a: ({ children }) => <span className="inactive-link">{children}</span>,
+    img: ({ alt }) => <span>[{alt || 'Image'}]</span>,
+  }}>{text}</Markdown>;
+});
+
 function Bubble({ turn, character, remember, branch, notify, waiting, streaming }) {
   const fromUser = turn.role === 'user';
   return <article className={'bubble ' + (fromUser ? 'user' : 'assistant')}>
@@ -406,11 +423,9 @@ function Bubble({ turn, character, remember, branch, notify, waiting, streaming 
       {!fromUser && <span className="speaker">{character?.name || 'HereSprint'}</span>}
       {waiting ? <div className="thinking"><span /><span /><span /><span className="sr-only">Preparing response</span></div> :
         fromUser ? <div className="plain-message">{turn.text}</div> :
-        streaming ? <div className="plain-message stream-text">{turn.text}<span className="cursor" /></div> :
-        <Markdown skipHtml remarkPlugins={[remarkGfm]} components={{
-          a: ({ children }) => <span className="inactive-link">{children}</span>,
-          img: ({ alt }) => <span>[{alt || 'Image'}]</span>,
-        }}>{turn.text}</Markdown>}
+        <div className="formatted-reply"><MarkdownReply text={turn.text} />
+          {streaming && <span className="cursor" aria-hidden="true" />}</div>}
+      {turn.stats && !streaming && <ReplyMetrics stats={turn.stats} />}
       {!waiting && !streaming && <div className="bubble-tools">
         <Tool icon={Copy} label="Copy message" onClick={async () => {
           try { await navigator.clipboard.writeText(turn.text); notify('Message copied.'); }
@@ -421,6 +436,18 @@ function Bubble({ turn, character, remember, branch, notify, waiting, streaming 
       </div>}
     </div>
   </article>;
+}
+
+function ReplyMetrics({ stats }) {
+  return <div className="reply-metrics" aria-label="Reply performance">
+    {stats.tokensPerSecond > 0 && <strong>{stats.tokensPerSecond.toFixed(1)} tokens/s</strong>}
+    {stats.tokens > 0 && <span>{stats.tokens} generated tokens</span>}
+    {stats.promptPerSecond > 0 && <span>{stats.promptPerSecond.toFixed(1)} prompt tokens/s</span>}
+    {stats.firstTokenSeconds > 0 && <span>{stats.firstTokenSeconds.toFixed(2)} s to first text</span>}
+    {stats.elapsedSeconds > 0 && <span>{stats.elapsedSeconds.toFixed(2)} s total</span>}
+    {stats.backend && <span>{backendName(stats.backend)}{stats.device && stats.device !== 'none' ? ' · ' + stats.device : ''}</span>}
+    {stats.modelLayers != null && <span>{stats.gpuLayers}/{stats.modelLayers} GPU layers</span>}
+  </div>;
 }
 
 function Performance({ active, hardware, checking, refreshHardware, last, model, working, start, end, act }) {
@@ -520,6 +547,8 @@ function Settings({ prefs, hardware, save, act, installCuda }) {
     <section className="panel settings"><h2>Inference</h2>
       <label>Performance mode <select value={state.performance} onChange={e => set('performance', e.target.value)}>
         <option value="eco">Eco</option><option value="balanced">Balanced</option><option value="performance">Performance</option><option value="quality">Quality</option></select></label>
+      {state.performance === 'performance' && <label>Experiment with prompt-lookup acceleration
+        <input type="checkbox" checked={Boolean(state.promptLookup)} onChange={e => set('promptLookup', e.target.checked)} /></label>}
       <label>Compute backend <select value={state.backend} onChange={e => setState(s => ({ ...s, backend: e.target.value, devices: '' }))}>
         <option value="auto">Automatic</option><option value="cpu">CPU</option><option value="vulkan">Vulkan</option>
         {hardware?.cuda?.length > 0 && <option value="cuda">CUDA</option>}</select></label>
@@ -541,7 +570,7 @@ function Settings({ prefs, hardware, save, act, installCuda }) {
         onChange={e => set('maxTokens', Number(e.target.value))} /></label>
       <label>Creativity <span className="range-wrap"><input type="range" min="0" max="2" step="0.05" value={state.temperature}
         aria-label="Creativity" onChange={e => set('temperature', Number(e.target.value))} />{state.temperature.toFixed(2)}</span></label>
-      <p className="subtle">Unload the current model from Performance to apply engine changes.</p>
+      <p className="subtle">Engine changes apply the next time you send a message.</p>
     </section>
     <section className="panel settings"><h2>Local data</h2>
       <label>Use saved memories in chat <input type="checkbox" checked={state.useMemory} onChange={e => set('useMemory', e.target.checked)} /></label>

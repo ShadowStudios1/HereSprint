@@ -17,7 +17,13 @@ Each character's notes and conversation recall are scoped to that character. The
 
 ## Performance and accessibility
 
-The default profile is Balanced. **Performance** shows detected hardware, engine details, and the last measured speed. Run **Compare backends** for a local timing using the same prompt on each detected backend. The results inform automatic backend choice for that model and machine. Manual controls are under **Settings**. Unload the active model to apply engine changes. Choose a smaller model or context if the app reports limited resources.
+Choose **Settings → Performance mode → Performance** to prioritize GPU offload. The next reply uses the updated engine settings. Performance mode uses a shorter automatic context for hybrid loads, and recovery can retry with more VRAM headroom or use CPU. Prompt-lookup acceleration is an optional experiment for a compatible discrete GPU. The speed gain depends on the model, hardware, and prompt.
+
+Replies format Markdown as they stream. The conversation stays where you are reading unless you choose **Jump to latest**. Completed replies show measured generation speed, token count, first-text latency, total time, and backend. GPU layer counts appear when reported by the engine.
+
+**Model library → Recommended for this PC** includes a dedicated uncensored section and checks for recently updated Hugging Face GGUF files that fit the detected memory and storage. Curated choices are still available when the live catalog is unavailable.
+
+The default profile is Balanced. **Performance** shows detected hardware, engine details, and the last measured speed. Run **Compare backends** for a local timing using the same prompt on each detected backend. The results can inform automatic backend choice for small models in Balanced mode. Manual controls are under **Settings**. Choose a smaller model or context if the app reports limited resources.
 
 Use Tab and Shift+Tab to move through controls. Ctrl+N opens a new chat. Light theme and a reduced-motion override are in Settings.
 

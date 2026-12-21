@@ -120,6 +120,9 @@ internal sealed class HardwareProbe(string modelPath)
         var fit = Estimate(model, hw, true);
         int context = prefs.Context > 0 ? Math.Clamp(prefs.Context, 512, 32768) :
             prefs.Performance switch { "eco" => 1024, "quality" => Math.Max(4096, fit.Context), _ => fit.Context };
+        bool performance = prefs.Performance == "performance";
+        if (performance && prefs.Context == 0 && fit.Tier is "hybrid" or "tight")
+            context = 1024;
         int threads = prefs.Performance == "eco" ? Math.Max(1, hw.Threads / 2) : hw.Threads;
         var choices = new List<RuntimePlan>();
         foreach (var (backend, devices) in new[] { ("cuda", hw.Cuda), ("vulkan", hw.Vulkan) })
@@ -131,8 +134,13 @@ internal sealed class HardwareProbe(string modelPath)
             if (selected.Length == 0 && devicesBySpeed.Length > 0) selected = [devicesBySpeed[0]];
             if (selected.Length == 0) continue;
             var ids = string.Join(',', selected.Select(device => device.Id));
-            choices.Add(new(backend, ids, context, threads, prefs.Performance == "performance" ? 512 : 256, false));
-            choices.Add(new(backend, ids, Math.Min(context, 1024), threads, 128, true));
+            bool discrete = selected.All(device => !IsShared(device));
+            int reserve = discrete ? (performance ? 384 : 576) : 850;
+            int batch = fit.Tier == "excellent" && performance ? 512 : 256;
+            if (performance && discrete && prefs.PromptLookup)
+                choices.Add(new(backend, ids, context, threads, batch, false, reserve, true));
+            choices.Add(new(backend, ids, context, threads, batch, false, reserve));
+            choices.Add(new(backend, ids, Math.Min(context, 1024), threads, 128, true, 1200));
         }
         var cpu = new RuntimePlan("cpu", "none", context, threads, 256, false);
         var cpuSafe = new RuntimePlan("cpu", "none", Math.Min(context, 1024), threads, 64, true);

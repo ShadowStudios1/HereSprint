@@ -43,7 +43,8 @@ internal sealed class Storage
         using var transaction = db.BeginTransaction();
         using var version = Command(db, "PRAGMA user_version");
         version.Transaction = transaction;
-        if (Convert.ToInt32(version.ExecuteScalar()) < 2)
+        int schema = Convert.ToInt32(version.ExecuteScalar());
+        if (schema < 2)
         {
             using var migration = Command(db, """
                 CREATE INDEX IF NOT EXISTS chats_profile ON chats(profile,updated);
@@ -65,6 +66,12 @@ internal sealed class Storage
                 """);
             migration.Transaction = transaction;
             migration.ExecuteNonQuery();
+        }
+        if (schema < 3)
+        {
+            using var stats = Command(db, "ALTER TABLE messages ADD COLUMN stats TEXT; PRAGMA user_version=3;");
+            stats.Transaction = transaction;
+            stats.ExecuteNonQuery();
         }
         transaction.Commit();
     }
@@ -159,18 +166,20 @@ internal sealed class Storage
     public void Rename(string id, string title) => Write("UPDATE chats SET title=$p1 WHERE id=$p0", id, title);
     public void DeleteChat(string id) => Write("DELETE FROM chats WHERE id=$p0", id);
 
-    public Turn[] History(string chat) => Read("SELECT id,role,text FROM messages WHERE chat=$p0 ORDER BY id",
-        row => new Turn(row.GetInt64(0), row.GetString(1), row.GetString(2)), chat);
+    public Turn[] History(string chat) => Read("SELECT id,role,text,stats FROM messages WHERE chat=$p0 ORDER BY id",
+        row => new Turn(row.GetInt64(0), row.GetString(1), row.GetString(2),
+            row.IsDBNull(3) ? null : JsonSerializer.Deserialize<ReplyStats>(row.GetString(3), Json.Web)), chat);
 
-    public void Commit(string chat, string model, string user, string reply)
+    public void Commit(string chat, string model, string user, string reply, ReplyStats? stats = null)
     {
         using var db = Open();
         using var transaction = db.BeginTransaction();
         using var command = Command(db, """
-            INSERT INTO messages(chat,role,text) VALUES($p0,'user',$p1),($p0,'assistant',$p2);
+            INSERT INTO messages(chat,role,text,stats) VALUES($p0,'user',$p1,NULL),($p0,'assistant',$p2,$p6);
             UPDATE chats SET model=$p3,updated=$p4,title=CASE WHEN title='New chat' THEN $p5 ELSE title END WHERE id=$p0;
             """, chat, user, reply, model, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-            string.Join(' ', user.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Take(9)));
+            string.Join(' ', user.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Take(9)),
+            stats is null ? null : JsonSerializer.Serialize(stats, Json.Web));
         command.Transaction = transaction;
         command.ExecuteNonQuery();
         transaction.Commit();
@@ -185,7 +194,7 @@ internal sealed class Storage
         using var transaction = db.BeginTransaction();
         using var command = Command(db, """
             INSERT INTO chats VALUES($p0,$p1,$p2,$p3,$p4);
-            INSERT INTO messages(chat,role,text) SELECT $p0,role,text FROM messages WHERE chat=$p5 AND id<=$p6 ORDER BY id;
+            INSERT INTO messages(chat,role,text,stats) SELECT $p0,role,text,stats FROM messages WHERE chat=$p5 AND id<=$p6 ORDER BY id;
             """, result.Id, result.Title, result.Model, result.Profile, result.Updated, source, until);
         command.Transaction = transaction;
         command.ExecuteNonQuery();

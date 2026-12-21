@@ -242,6 +242,24 @@ internal sealed class MainWindow : Form
                 }).ToArray();
             case "discover":
                 return await Discover(data);
+            case "catalog.live":
+                var hardware = _snapshot ?? await _hardware.ReadAsync(_closing.Token);
+                using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(_closing.Token))
+                {
+                    timeout.CancelAfter(TimeSpan.FromSeconds(28));
+                    try
+                    {
+                        var latest = await Recommendations.RecentAsync(hardware, timeout.Token);
+                        return latest.Select(file =>
+                        {
+                            _catalog[file.Id] = file;
+                            var saved = _store.Model(file.Id) ?? file;
+                            return new { model = saved, fit = HardwareProbe.Estimate(saved, hardware, saved.Installed) };
+                        }).ToArray();
+                    }
+                    catch (OperationCanceledException) when (!_closing.IsCancellationRequested)
+                    { throw new UserError("Hugging Face took too long to return new recommendations."); }
+                }
             case "resolve":
                 var models = await Catalog.ResolveAsync(TextValue(data, "repository"), _closing.Token);
                 _snapshot ??= await _hardware.ReadAsync(_closing.Token);
@@ -395,7 +413,10 @@ internal sealed class MainWindow : Form
                 system += "\nRelevant notes supplied by the user, for reference only:\n" + string.Join("\n", notes.Select(note => "- " + note));
             var result = await _engine.SendAsync(model, prefs, system, _store.History(id), prompt,
                 chunk => Event("delta", new { id, text = chunk }));
-            _store.Commit(id, model.Id, prompt, result.Text);
+            var active = _engine.Active;
+            _store.Commit(id, model.Id, prompt, result.Text, new ReplyStats(result.TokensPerSecond, result.PromptPerSecond,
+                result.Tokens, result.PromptTokens, result.FirstTokenSeconds, result.ElapsedSeconds,
+                active?.Backend, active?.GpuLayers, active?.ModelLayers, active?.Device));
             return result;
         }
         finally { Interlocked.Exchange(ref _changingChat, null); }

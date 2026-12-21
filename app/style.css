@@ -374,3 +374,8 @@ thead th { color: var(--muted); }
 .character-summary > div { flex: 1; }
 .character-editor small { margin-left: 5px; }
 .back-link { margin-bottom: 8px; }
+.chat-follow { display: flex; justify-content: flex-end; margin-bottom: 6px; }
+.chat-follow .soft { min-height: 29px; font-size: 12px; }
+.reply-metrics { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-top: 9px; padding-top: 7px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11px; }
+.reply-metrics strong { color: var(--accent); }
+.formatted-reply .cursor { margin-top: 4px; }

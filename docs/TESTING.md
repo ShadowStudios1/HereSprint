@@ -1,5 +1,12 @@
 # Verification coverage
 
+## 0.3 release
+
+- Installed the Windows x64 package in an isolated folder and ran the inference self-test from the installed executable.
+- Reopened a reply with saved timing data. Confirmed that changing to Performance mode reloads the same GGUF on the RTX 3050 via Vulkan.
+- Checked the live Recommended tab in the desktop app. It displayed recently updated standard and publisher-labeled uncensored GGUF files filtered by available memory and storage.
+- The matched 0.8B benchmark measured 27.6 tokens/s on CPU and 54.3 tokens/s on Vulkan. The separate short Performance-mode prompt had a slower start. These checks did not measure any speed gain on the 9B model.
+
 ## 0.2 release
 
 - Installed the Windows x64 package in an isolated folder and ran the feature checks from the installed executable.
