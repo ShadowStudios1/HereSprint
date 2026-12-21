@@ -1,0 +1,35 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace HereSprint;
+
+internal static class Json
+{
+    public static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
+}
+
+internal sealed record ModelFile(string Id, string Name, string Label, string Repository, string Revision,
+    string File, long Bytes, string? Hash, string License, string Kind, string? Path = null)
+{
+    public bool Installed => Path is not null && System.IO.File.Exists(Path);
+}
+
+internal sealed record Device(string Id, string Name, long Total, long Free);
+internal sealed record Hardware(string Cpu, int Logical, int Threads, long Total, long Free, long DiskFree,
+    Device[] Vulkan, Device[] Cuda, string[] Adapters);
+internal sealed record Fit(string Tier, string Reason, int Context, long EstimatedRam);
+internal sealed record Job(string Id, ModelFile Model, string Status, long Received, long Total,
+    double Speed = 0, string? Error = null);
+internal sealed record Chat(string Id, string Title, string? Model, string? Profile, long Updated);
+internal sealed record Turn(long Id, string Role, string Text);
+internal sealed record Preset(string Id, string Name, string Prompt, string Kind);
+internal sealed record RuntimePlan(string Backend, string Device, int Context, int Threads, int Batch, bool LowMemory);
+internal sealed record ActiveModel(string Id, string Name, string Backend, string Device, int Context, int Threads,
+    double LoadSeconds, bool Recovered, string? Detail, int? GpuLayers, int? ModelLayers);
+internal sealed record Generation(string Text, double TokensPerSecond, double PromptPerSecond, int Tokens, int PromptTokens,
+    double FirstTokenSeconds);
+internal sealed record Preferences(string Theme = "dark", string Performance = "balanced", string Backend = "auto",
+    bool ReducedMotion = false, int Context = 0, double Temperature = 0.7, int MaxTokens = 512, bool UseMemory = true,
+    string Devices = "");
+
+internal sealed class UserError(string message) : Exception(message);

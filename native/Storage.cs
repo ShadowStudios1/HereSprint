@@ -1,0 +1,175 @@
+using Microsoft.Data.Sqlite;
+using System.Text.Json;
+
+namespace HereSprint;
+
+internal sealed class Storage
+{
+    private readonly string _connection;
+    public string Root { get; }
+    public string Models { get; }
+    public Preferences Prefs => Get<Preferences>("prefs") ?? new();
+
+    public Storage(string root)
+    {
+        Root = root;
+        Models = Path.Combine(root, "models");
+        Directory.CreateDirectory(Models);
+        _connection = new SqliteConnectionStringBuilder { DataSource = Path.Combine(root, "heresprint.db") }.ToString();
+        using var connection = Open();
+        Exec(connection, """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS models (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS chats (id TEXT PRIMARY KEY, title TEXT NOT NULL, model TEXT, profile TEXT, updated INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, chat TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE, role TEXT NOT NULL, text TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS messages_chat ON messages(chat,id);
+            CREATE TABLE IF NOT EXISTS presets (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS memories (id INTEGER PRIMARY KEY, text TEXT NOT NULL);
+            CREATE VIRTUAL TABLE IF NOT EXISTS memory_search USING fts5(text, content='memories', content_rowid='id');
+            CREATE TRIGGER IF NOT EXISTS memory_insert AFTER INSERT ON memories BEGIN
+                INSERT INTO memory_search(rowid,text) VALUES(new.id,new.text);
+            END;
+            CREATE TRIGGER IF NOT EXISTS memory_delete AFTER DELETE ON memories BEGIN
+                INSERT INTO memory_search(memory_search,rowid,text) VALUES('delete',old.id,old.text);
+            END;
+            PRAGMA user_version=1;
+            """);
+    }
+
+    private SqliteConnection Open()
+    {
+        var connection = new SqliteConnection(_connection);
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;";
+        command.ExecuteNonQuery();
+        return connection;
+    }
+
+    private static SqliteCommand Command(SqliteConnection db, string sql, params object?[] values)
+    {
+        var command = db.CreateCommand();
+        command.CommandText = sql;
+        for (int i = 0; i < values.Length; i++) command.Parameters.AddWithValue($"$p{i}", values[i] ?? DBNull.Value);
+        return command;
+    }
+
+    private static int Exec(SqliteConnection db, string sql, params object?[] values)
+    {
+        using var command = Command(db, sql, values);
+        return command.ExecuteNonQuery();
+    }
+
+    private T[] Read<T>(string sql, Func<SqliteDataReader, T> map, params object?[] values)
+    {
+        using var db = Open();
+        using var command = Command(db, sql, values);
+        using var rows = command.ExecuteReader();
+        var result = new List<T>();
+        while (rows.Read()) result.Add(map(rows));
+        return [.. result];
+    }
+
+    private void Write(string sql, params object?[] values)
+    {
+        using var db = Open();
+        Exec(db, sql, values);
+    }
+
+    public T? Get<T>(string key) => ReadValue<T>("kv", "key", key);
+    public void Put<T>(string key, T value) => Save("kv", "key", key, value);
+    public ModelFile[] Inventory() => ReadValues<ModelFile>("models");
+    public ModelFile? Model(string id) => ReadValue<ModelFile>("models", "id", id);
+    public void SaveModel(ModelFile model) => Save("models", "id", model.Id, model);
+    public void ForgetModel(string id) => Write("DELETE FROM models WHERE id=$p0", id);
+    public Job[] Jobs() => ReadValues<Job>("jobs");
+    public void SaveJob(Job job) => Save("jobs", "id", job.Id, job);
+    public void ForgetJob(string id) => Write("DELETE FROM jobs WHERE id=$p0", id);
+    public Preset[] Presets() => ReadValues<Preset>("presets");
+    public Preset? Preset(string id) => ReadValue<Preset>("presets", "id", id);
+    public void SavePreset(Preset preset) => Save("presets", "id", preset.Id, preset);
+    public void ForgetPreset(string id) => Write("DELETE FROM presets WHERE id=$p0", id);
+
+    private T[] ReadValues<T>(string table) => Read($"SELECT value FROM {table} ORDER BY rowid DESC",
+        row => JsonSerializer.Deserialize<T>(row.GetString(0), Json.Web)!);
+
+    private T? ReadValue<T>(string table, string column, string key) =>
+        Read($"SELECT value FROM {table} WHERE {column}=$p0", row => JsonSerializer.Deserialize<T>(row.GetString(0), Json.Web), key)
+            .FirstOrDefault();
+
+    private void Save<T>(string table, string column, string key, T value) =>
+        Write($"INSERT INTO {table}({column},value) VALUES($p0,$p1) ON CONFLICT({column}) DO UPDATE SET value=excluded.value",
+            key, JsonSerializer.Serialize(value, Json.Web));
+
+    private static Chat ChatRow(SqliteDataReader row) => new(row.GetString(0), row.GetString(1),
+        row.IsDBNull(2) ? null : row.GetString(2), row.IsDBNull(3) ? null : row.GetString(3), row.GetInt64(4));
+
+    public Chat[] Chats() => Read("SELECT id,title,model,profile,updated FROM chats ORDER BY updated DESC", ChatRow);
+    public Chat? Chat(string id) => Read("SELECT id,title,model,profile,updated FROM chats WHERE id=$p0", ChatRow, id).FirstOrDefault();
+    public Chat Create(string? profile = null)
+    {
+        var chat = new Chat(Guid.NewGuid().ToString("N"), "New chat", null, profile, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        Write("INSERT INTO chats VALUES($p0,$p1,$p2,$p3,$p4)", chat.Id, chat.Title, chat.Model, chat.Profile, chat.Updated);
+        return chat;
+    }
+    public void Rename(string id, string title) => Write("UPDATE chats SET title=$p1 WHERE id=$p0", id, title);
+    public void DeleteChat(string id) => Write("DELETE FROM chats WHERE id=$p0", id);
+
+    public Turn[] History(string chat) => Read("SELECT id,role,text FROM messages WHERE chat=$p0 ORDER BY id",
+        row => new Turn(row.GetInt64(0), row.GetString(1), row.GetString(2)), chat);
+
+    public void Commit(string chat, string model, string user, string reply)
+    {
+        using var db = Open();
+        using var transaction = db.BeginTransaction();
+        using var command = Command(db, """
+            INSERT INTO messages(chat,role,text) VALUES($p0,'user',$p1),($p0,'assistant',$p2);
+            UPDATE chats SET model=$p3,updated=$p4,title=CASE WHEN title='New chat' THEN $p5 ELSE title END WHERE id=$p0;
+            """, chat, user, reply, model, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            string.Join(' ', user.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Take(9)));
+        command.Transaction = transaction;
+        command.ExecuteNonQuery();
+        transaction.Commit();
+    }
+
+    public Chat Branch(string source, long until)
+    {
+        var original = Chat(source) ?? throw new UserError("That conversation is missing.");
+        var result = original with { Id = Guid.NewGuid().ToString("N"), Title = original.Title + " (branch)",
+            Updated = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
+        using var db = Open();
+        using var transaction = db.BeginTransaction();
+        using var command = Command(db, """
+            INSERT INTO chats VALUES($p0,$p1,$p2,$p3,$p4);
+            INSERT INTO messages(chat,role,text) SELECT $p0,role,text FROM messages WHERE chat=$p5 AND id<=$p6 ORDER BY id;
+            """, result.Id, result.Title, result.Model, result.Profile, result.Updated, source, until);
+        command.Transaction = transaction;
+        command.ExecuteNonQuery();
+        transaction.Commit();
+        return result;
+    }
+
+    public object[] Memories() => Read<object>("SELECT id,text FROM memories ORDER BY id DESC",
+        row => new { id = row.GetInt64(0), text = row.GetString(1) });
+    public void Remember(string text) => Write("INSERT INTO memories(text) VALUES($p0)", text);
+    public void Forget(long id) => Write("DELETE FROM memories WHERE id=$p0", id);
+    public string[] Recall(string text)
+    {
+        var words = System.Text.RegularExpressions.Regex.Matches(text.ToLowerInvariant(), @"\p{L}{4,}")
+            .Select(match => match.Value).Where(word => word is not ("that" or "this" or "with" or "what" or "please" or "about"))
+            .Distinct().Take(14).Select(word => $"\"{word}\"").ToArray();
+        if (words.Length == 0) return [];
+        return Read("SELECT m.text FROM memory_search JOIN memories m ON m.id=memory_search.rowid WHERE memory_search MATCH $p0 ORDER BY bm25(memory_search) LIMIT 5",
+            row => row.GetString(0), string.Join(" OR ", words));
+    }
+
+    public void Backup(string target)
+    {
+        using var live = Open();
+        using var copy = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = target }.ToString());
+        copy.Open();
+        live.BackupDatabase(copy);
+    }
+}
