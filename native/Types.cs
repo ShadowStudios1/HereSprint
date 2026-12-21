@@ -22,7 +22,11 @@ internal sealed record Job(string Id, ModelFile Model, string Status, long Recei
     double Speed = 0, string? Error = null);
 internal sealed record Chat(string Id, string Title, string? Model, string? Profile, long Updated);
 internal sealed record Turn(long Id, string Role, string Text);
-internal sealed record Preset(string Id, string Name, string Prompt, string Kind);
+internal sealed record Preset(string Id, string Name, string Prompt, string Kind,
+    string Description = "", string Greeting = "", bool RecallChats = true);
+internal sealed record CharacterNote(long Id, string Text);
+internal sealed record RepositoryHit(string Id, DateTimeOffset? Updated, long Downloads, long Trending,
+    bool Community, bool Gated, string? Task);
 internal sealed record RuntimePlan(string Backend, string Device, int Context, int Threads, int Batch, bool LowMemory);
 internal sealed record ActiveModel(string Id, string Name, string Backend, string Device, int Context, int Threads,
     double LoadSeconds, bool Recovered, string? Detail, int? GpuLayers, int? ModelLayers);

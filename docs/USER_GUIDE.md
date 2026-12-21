@@ -7,7 +7,13 @@
 3. Select **Install selected**. The first model to finish is checked and loaded, then chat opens. Additional downloads stay queued.
 4. Use the model picker below the chat box to switch. Enter sends your message and Shift+Enter inserts a line break.
 
-Open **Model library** to discover public models or import a GGUF. Downloads can pause and resume, and the app checks size and SHA-256 before putting a file into the installed inventory. After a restart, any interrupted job is paused until resumed.
+Open **Model library → Hugging Face** to see live results. Search by model name, filter to **Uncensored** or **Standard**, or paste a repository link. **Choose GGUF** shows individual quantizations, exact filenames, download sizes, and hardware-fit estimates. Select one or more files and choose **Install selected**. Uncensored labels reflect repository names and publisher tags. Downloads can pause and resume, and the app checks size and SHA-256 before putting a file into the installed inventory. After a restart, any interrupted job is paused until resumed.
+
+## Characters
+
+Open **Characters → New character** and enter a name and personality. An optional greeting appears at the start of each new chat. Choose **Start chat** and select any installed model. A character can bring relevant details from their previous chats into a new conversation, and you can pin details from a chat or add them through that character's **Memory** page. To use saved notes alone, edit the character and turn off recall of past chats.
+
+Each character's notes and conversation recall are scoped to that character. The **Memory** item in the main sidebar is the general assistant's separate memory. Deleting a character removes their saved notes while keeping their old conversations.
 
 ## Performance and accessibility
 

@@ -12,6 +12,6 @@ llama.cpp runs as a child worker with one active chat slot. It starts on IPv4 lo
 - **Recovery** lowers context and batch settings, increases memory headroom, then tries CPU when a compatible graphics runtime cannot start. The host reports recovery and preserves committed conversations.
 - **Context** is sized per model attempt. The app formats and tokenizes prompts in the worker and removes oldest exchanges when needed to fit the answer budget.
 - **Storage** uses SQLite WAL for chats, notes, settings, jobs, and measurements. Weights remain outside SQLite and outside the setup.
-- **Memory** consists of user-written notes and local SQLite FTS retrieval. Saved assistants supply per-conversation instructions.
+- **Memory** uses SQLite FTS. General assistant notes are separate from character notes. A character can recall relevant messages from its own prior chats, with recent user messages as a fallback. Character notes and chat recall use the profile ID for isolation. Past-chat recall can be disabled per character.
 
 [llama.cpp release](https://github.com/ggml-org/llama.cpp/releases/tag/b13580) · [Server endpoints and flags](https://github.com/ggml-org/llama.cpp/blob/b13580/tools/server/README.md) · [Layer splitting](https://github.com/ggml-org/llama.cpp/blob/master/docs/multi-gpu.md)

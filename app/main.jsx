@@ -1,18 +1,20 @@
 import { createRoot } from 'react-dom/client';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
-import { ArrowDown, ArrowRight, ArrowUp, ChatCircleDots, Copy, Cpu,
+import { ArrowRight, ArrowUp, BookmarkSimple, ChatCircleDots, Copy,
   DownloadSimple, Export, FolderOpen, Gauge, GitBranch, HardDrive, Lightning, List,
   Note, PencilSimple, Plus, Repeat, SealCheck, SlidersHorizontal, Sparkle, Square, Stack,
-  Trash, WarningCircle, X } from '@phosphor-icons/react';
+  Trash, UserCircle, WarningCircle, X } from '@phosphor-icons/react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { backendName, bytes, call, subscribe } from './native';
-import { ActiveLabel, DownloadRow, HardwarePanel, Heading, Mark, ModelRow, Onboarding, Spin, Tool, Transition } from './ui';
+import { ActiveLabel, DownloadRow, Empty, HardwarePanel, Heading, Mark, Onboarding, Spin, Tool, Transition } from './ui';
+import { CharacterBadge, Characters } from './characters';
+import { Models } from './library';
 import './style.css';
 
 const pages = [
-  ['chat', 'Chat', ChatCircleDots], ['models', 'Model library', Stack],
+  ['chat', 'Chat', ChatCircleDots], ['models', 'Model library', Stack], ['characters', 'Characters', UserCircle],
   ['downloads', 'Downloads', DownloadSimple], ['performance', 'Performance', Gauge],
   ['memory', 'Memory', Note], ['assistants', 'Assistants', Sparkle], ['settings', 'Settings', SlidersHorizontal],
 ];
@@ -35,6 +37,7 @@ function App() {
   const [chosen, setChosen] = useState([]);
   const [modelId, setModelId] = useState('');
   const [chatId, setChatId] = useState('');
+  const [characterFocus, setCharacterFocus] = useState('');
   const [messages, setMessages] = useState([]);
   const [draft, setDraft] = useState('');
   const [pending, setPending] = useState(null);
@@ -155,6 +158,7 @@ function App() {
   const model = installed.find(item => item.id === modelId) || installed[0];
   const active = state.active;
   const rootChat = state.chats.find(chat => chat.id === chatId);
+  const character = state.presets.find(profile => profile.id === rootChat?.profile && profile.kind === 'character');
   const usableJobs = state.jobs.filter(job => ['queued', 'downloading', 'verifying', 'paused', 'error'].includes(job.status));
   const navigate = (target) => { setPage(target); setSetup(false); };
 
@@ -255,6 +259,17 @@ function App() {
     await selectChat(copy);
   }
 
+  function rememberTurn(turn) {
+    if (!character) return;
+    const excerpt = turn.text.trim().slice(0, 1600);
+    const text = 'This note will be available in future chats with ' + character.name + '.' +
+      (turn.text.length > 1600 ? ' It contains the first 1,600 characters of this message.' : '');
+    setDialog({ title: 'Save character memory', text, label: 'Save memory', run: async () => {
+      await call('character.remember', { profile: character.id, text: excerpt });
+      notify('Saved to ' + character.name + '’s memory.');
+    } });
+  }
+
   async function applyPrefs(next) {
     const value = await call('settings', next);
     setPrefs(value);
@@ -283,9 +298,11 @@ function App() {
         <main className="workspace">
           <header className="topbar"><div className="topbar-start">
             <Tool label={sidebar ? 'Hide sidebar' : 'Show sidebar'} icon={List} onClick={() => setSidebar(s => !s)} />
-            <span>{pages.find(item => item[0] === page)?.[1]}</span></div>
+            <span>{page === 'chat' && character ? character.name : pages.find(item => item[0] === page)?.[1]}</span></div>
             <div className="topbar-end"><ActiveLabel active={active} stage={stage} />
               {page === 'chat' && rootChat && <div className="topbar-tools">
+                {character && <Tool icon={BookmarkSimple} label={'Open ' + character.name + '’s memory'}
+                  onClick={() => { setCharacterFocus(character.id); navigate('characters'); }} />}
                 <Tool icon={PencilSimple} label="Rename chat" onClick={rename} disabled={Boolean(pending)} />
                 <Tool icon={Export} label="Export chat" onClick={() => act(() => call('export', { id: chatId }))} />
                 <Tool icon={Trash} label="Delete chat" onClick={removeChat} disabled={Boolean(pending)} />
@@ -295,21 +312,24 @@ function App() {
           {page === 'chat' && <section className="chat-surface" aria-label="Conversation">
             <div className="chat-scroll" ref={visible}>
               {messages.length === 0 && pending?.id !== chatId ? <Transition className="chat-hero">
-                <div className="chat-identity"><Mark /><span className="orbit" aria-hidden="true" /></div>
-                <h1>What would you like to do?</h1><p>{model ? 'Ask a question, get unstuck, or work through an idea.' : 'Pick a model to start chatting on this PC.'}</p>
-                {model ? <div className="starter-row">{starters.map(([title, text]) =>
+                <div className="chat-identity">{character ? <CharacterBadge character={character} className="character-hero-avatar" /> : <Mark />}
+                  <span className="orbit" aria-hidden="true" /></div>
+                <h1>{character ? 'Chat with ' + character.name : 'What would you like to do?'}</h1>
+                <p>{model ? character?.description || (character ? 'Send a message to start.' : 'Ask a question, get unstuck, or work through an idea.') : 'Pick a model to start chatting on this PC.'}</p>
+                {model ? !character && <div className="starter-row">{starters.map(([title, text]) =>
                   <button key={title} className="soft" onClick={() => { setDraft(text); composer.current?.focus(); }}>{title} <ArrowRight size={15} /></button>)}</div> :
                   <div className="starter-row"><button className="primary" onClick={() => navigate('models')}>Find a model <ArrowRight size={17} /></button>
                     <button className="soft" onClick={importFile}><FolderOpen size={16} /> Import GGUF</button></div>}
               </Transition> : <div className="conversation">
-                {messages.map(turn => <Bubble key={turn.id} turn={turn} branch={() => act(() => branch(turn))} notify={notify} />)}
+                {messages.map(turn => <Bubble key={turn.id} turn={turn} character={character}
+                  remember={character ? () => rememberTurn(turn) : undefined} branch={() => act(() => branch(turn))} notify={notify} />)}
                 {pending?.id === chatId && <><Bubble turn={{ role: 'user', text: pending.text }} notify={notify} />
-                  <Bubble turn={{ role: 'assistant', text: pending.reply }} waiting={!pending.reply} streaming notify={notify} /></>}
+                  <Bubble turn={{ role: 'assistant', text: pending.reply }} character={character} waiting={!pending.reply} streaming notify={notify} /></>}
               </div>}
             </div>
             <div className="composer-wrap">
               <form className="composer" onSubmit={send}>
-                <textarea ref={composer} aria-label="Message" placeholder={model ? 'Message HereSprint' : 'Install a model to start chatting'}
+                <textarea ref={composer} aria-label="Message" placeholder={model ? 'Message ' + (character?.name || 'HereSprint') : 'Install a model to start chatting'}
                   value={draft} onChange={event => setDraft(event.target.value)} disabled={!model || working}
                   maxLength={24000} onKeyDown={event => {
                     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -333,7 +353,7 @@ function App() {
             </div>
           </section>}
           {page === 'models' && <Models entries={catalog} models={installed} jobs={state.jobs} loading={checking} refresh={refreshHardware}
-            act={act} install={id => act(() => queue([id]))} importFile={importFile}
+            act={act} install={ids => act(() => queue(ids))} importFile={importFile}
             select={id => { setModelId(id); navigate('chat'); }}
             remove={item => confirm('Remove this model?', item.repository ? 'The installed model file will be deleted from this PC.' :
               'The model will be removed from HereSprint. The original GGUF file stays where it is.',
@@ -353,7 +373,10 @@ function App() {
             act={act} start={() => setWorking(true)} end={() => { setWorking(false); setStage(''); }} />}
           {page === 'memory' && <Memory notes={state.memories} enabled={prefs.useMemory}
             act={act} update={notes => setState(s => ({ ...s, memories: notes }))} confirm={confirm} />}
-          {page === 'assistants' && <Assistants presets={state.presets} act={act} open={preset => newChat(preset)}
+          {page === 'characters' && <Characters characters={state.presets.filter(profile => profile.kind === 'character')}
+            focused={characterFocus} focus={setCharacterFocus} act={act} open={preset => newChat(preset)}
+            update={presets => setState(s => ({ ...s, presets }))} confirm={confirm} />}
+          {page === 'assistants' && <Assistants presets={state.presets.filter(profile => profile.kind !== 'character')} act={act} open={preset => newChat(preset)}
             update={presets => setState(s => ({ ...s, presets }))} confirm={confirm} />}
           {page === 'settings' && <Settings key={JSON.stringify(prefs)} prefs={prefs} hardware={hardware}
             save={next => act(() => applyPrefs(next))} act={act}
@@ -374,12 +397,13 @@ function App() {
   </MotionConfig>;
 }
 
-function Bubble({ turn, branch, notify, waiting, streaming }) {
+function Bubble({ turn, character, remember, branch, notify, waiting, streaming }) {
   const fromUser = turn.role === 'user';
   return <article className={'bubble ' + (fromUser ? 'user' : 'assistant')}>
-    {!fromUser && <span className="avatar"><Lightning size={17} weight="fill" /></span>}
+    {!fromUser && (character ? <CharacterBadge character={character} className="character-message-avatar" /> :
+      <span className="avatar"><Lightning size={17} weight="fill" /></span>)}
     <div className="bubble-body">
-      {!fromUser && <span className="speaker">HereSprint</span>}
+      {!fromUser && <span className="speaker">{character?.name || 'HereSprint'}</span>}
       {waiting ? <div className="thinking"><span /><span /><span /><span className="sr-only">Preparing response</span></div> :
         fromUser ? <div className="plain-message">{turn.text}</div> :
         streaming ? <div className="plain-message stream-text">{turn.text}<span className="cursor" /></div> :
@@ -393,80 +417,10 @@ function Bubble({ turn, branch, notify, waiting, streaming }) {
           catch { notify('Select the text to copy the message.', true); }
         }} />
         {branch && <Tool icon={GitBranch} label="Branch at this message" onClick={branch} />}
+        {remember && <Tool icon={BookmarkSimple} label={'Save to ' + character.name + '’s memory'} onClick={remember} />}
       </div>}
     </div>
   </article>;
-}
-
-function Empty({ icon: Icon, title, text }) {
-  return <div className="empty"><span className="icon-box"><Icon size={23} /></span><h3>{title}</h3><p>{text}</p></div>;
-}
-
-function Models({ entries, models, jobs, loading, refresh, act, install, importFile, select, remove }) {
-  const [tab, setTab] = useState('fit');
-  const [query, setQuery] = useState('');
-  const [sort, setSort] = useState('recent');
-  const [waiting, setWaiting] = useState(false);
-  const [found, setFound] = useState(null);
-  const [files, setFiles] = useState(null);
-  const [repository, setRepository] = useState('');
-  const repoLink = repo => call('open', { url: 'https://huggingface.co/' + repo });
-  const status = id => jobs.find(job => job.id === id)?.status;
-  const row = entry => <ModelRow key={entry.model.id} entry={entry} status={status(entry.model.id)} onInstall={() => install(entry.model.id)}
-    onSource={entry.model.repository ? () => act(() => repoLink(entry.model.repository)) : undefined} />;
-
-  function run(task) {
-    return act(async () => {
-      setWaiting(true);
-      try { return await task(); }
-      finally { setWaiting(false); }
-    });
-  }
-  const resolve = (id) => run(async () => { setFiles(await call('resolve', { repository: id })); setRepository(id); });
-  const search = (event) => {
-    event.preventDefault();
-    if (query.startsWith('https://') || (query.includes('/') && !query.includes(' '))) return resolve(query);
-    return run(async () => { setFiles(null); setFound(await call('discover', { query, sort })); });
-  };
-  return <Transition className="page-scroll"><div className="content">
-    <Heading title="Model library" text="Choose what to run on this PC."
-      actions={<button className="soft" onClick={importFile}><FolderOpen size={18} /> Import GGUF</button>} />
-    <div className="tabs" role="group" aria-label="Model sources">
-      {[['fit', 'Recommended'], ['local', 'Installed (' + models.length + ')'], ['online', 'Discover online']].map(([key, label]) =>
-        <button key={key} className={tab === key ? 'active-tab' : ''} aria-pressed={tab === key} onClick={() => setTab(key)}>{label}</button>)}
-    </div>
-    {tab === 'fit' && <>
-      <div className="section-label"><span><Cpu size={17} /> Matched to your hardware</span>
-        <button className="text-btn" onClick={refresh} disabled={loading}><Repeat size={15} /> {loading ? 'Checking…' : 'Check again'}</button></div>
-      <div className="model-list">{entries.map(row)}</div>
-      {!entries.length && <div className="blank-row"><Spin /> Checking this PC…</div>}
-    </>}
-    {tab === 'local' && (models.length ? <div className="model-list">{models.map(model =>
-      <div className="model-row" key={model.id}><span className="model-glyph mint"><Lightning size={20} /></span>
-        <div className="model-desc"><strong>{model.name}</strong><div className="model-meta">{bytes(model.bytes)} <i /> {model.label}</div></div>
-        <button className="soft" onClick={() => select(model.id)}>Chat <ArrowRight size={15} /></button>
-        <Tool icon={Trash} label={'Remove ' + model.name} onClick={() => remove(model)} /></div>)}</div> :
-      <Empty icon={Stack} title="No models installed" text="Download a recommended model or import a GGUF file." />)}
-    {tab === 'online' && <>
-      <form className="search-row" onSubmit={search}>
-        <input aria-label="Search Hugging Face" placeholder="Search Hugging Face or paste a model link" value={query} onChange={e => setQuery(e.target.value)} />
-        <select aria-label="Sort models" value={sort} onChange={e => setSort(e.target.value)}>
-          <option value="recent">Recently updated</option><option value="trending">Trending</option><option value="downloads">Most downloaded</option>
-        </select>
-        <button className="primary" disabled={waiting}>{waiting ? <Spin /> : 'Search'}</button>
-      </form>
-      {files ? <><div className="section-label"><button className="text-btn" onClick={() => setFiles(null)}>← Back to search</button>
-        <button className="text-btn" onClick={() => act(() => repoLink(repository.replace('https://huggingface.co/', '')))}>Repository <ArrowRight size={15} /></button></div>
-        <div className="model-list">{files.map(row)}</div></> :
-        found?.length ? <div className="model-list">{found.map(item => <div key={item.id} className="model-row">
-          <span className="model-glyph mint"><Stack size={21} /></span><div className="model-desc"><strong>{item.id.split('/')[1]}</strong>
-            <div className="model-meta">{item.id.split('/')[0]} <i /> {item.downloads.toLocaleString()} downloads
-              {item.community && <><i /> Community</>}</div></div>
-          <button className="soft" disabled={waiting} onClick={() => resolve(item.id)}>View files <ArrowRight size={15} /></button>
-        </div>)}</div> : <Empty icon={Stack} title={found ? 'No matching models' : 'Discover GGUF models'}
-          text={found ? 'Try another name or paste a Hugging Face model link.' : 'Searching connects to Hugging Face. Your chats stay on this PC.'} />}
-    </>}
-  </div></Transition>;
 }
 
 function Performance({ active, hardware, checking, refreshHardware, last, model, working, start, end, act }) {
@@ -527,7 +481,7 @@ function Assistants({ presets, act, open, update, confirm }) {
   const [edit, setEdit] = useState(null);
   const field = (name, value) => setEdit(s => ({ ...s, [name]: value }));
   return <Transition className="page-scroll"><div className="content">
-    <Heading title="Assistants" text="Save instructions for a task, writing style, or character."
+    <Heading title="Assistants" text="Save instructions for a task or writing style."
       actions={<button className="soft" onClick={() => setEdit({ id: '', name: '', prompt: '', kind: 'assistant' })}><Plus size={18} /> New assistant</button>} />
     {edit && <form className="panel form-stack" onSubmit={event => { event.preventDefault(); act(async () => {
       update(await call('preset.save', edit)); setEdit(null);

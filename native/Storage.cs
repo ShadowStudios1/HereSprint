@@ -34,8 +34,39 @@ internal sealed class Storage
             CREATE TRIGGER IF NOT EXISTS memory_delete AFTER DELETE ON memories BEGIN
                 INSERT INTO memory_search(memory_search,rowid,text) VALUES('delete',old.id,old.text);
             END;
-            PRAGMA user_version=1;
             """);
+        UpgradeCharacterMemory(connection);
+    }
+
+    private static void UpgradeCharacterMemory(SqliteConnection db)
+    {
+        using var transaction = db.BeginTransaction();
+        using var version = Command(db, "PRAGMA user_version");
+        version.Transaction = transaction;
+        if (Convert.ToInt32(version.ExecuteScalar()) < 2)
+        {
+            using var migration = Command(db, """
+                CREATE INDEX IF NOT EXISTS chats_profile ON chats(profile,updated);
+                CREATE TABLE IF NOT EXISTS character_notes (
+                    id INTEGER PRIMARY KEY,
+                    profile TEXT NOT NULL REFERENCES presets(id) ON DELETE CASCADE,
+                    text TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS character_notes_profile ON character_notes(profile,id);
+                CREATE VIRTUAL TABLE IF NOT EXISTS character_chat_search USING fts5(text, content='messages', content_rowid='id');
+                INSERT INTO character_chat_search(character_chat_search) VALUES('rebuild');
+                CREATE TRIGGER IF NOT EXISTS character_message_insert AFTER INSERT ON messages BEGIN
+                    INSERT INTO character_chat_search(rowid,text) VALUES(new.id,new.text);
+                END;
+                CREATE TRIGGER IF NOT EXISTS character_message_delete AFTER DELETE ON messages BEGIN
+                    INSERT INTO character_chat_search(character_chat_search,rowid,text) VALUES('delete',old.id,old.text);
+                END;
+                PRAGMA user_version=2;
+                """);
+            migration.Transaction = transaction;
+            migration.ExecuteNonQuery();
+        }
+        transaction.Commit();
     }
 
     private SqliteConnection Open()
@@ -110,8 +141,19 @@ internal sealed class Storage
     public Chat? Chat(string id) => Read("SELECT id,title,model,profile,updated FROM chats WHERE id=$p0", ChatRow, id).FirstOrDefault();
     public Chat Create(string? profile = null)
     {
-        var chat = new Chat(Guid.NewGuid().ToString("N"), "New chat", null, profile, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-        Write("INSERT INTO chats VALUES($p0,$p1,$p2,$p3,$p4)", chat.Id, chat.Title, chat.Model, chat.Profile, chat.Updated);
+        var preset = profile is null ? null : Preset(profile) ?? throw new UserError("That profile is no longer available.");
+        var chat = new Chat(Guid.NewGuid().ToString("N"), preset?.Kind == "character" ? $"Chat with {preset.Name}" : "New chat",
+            null, profile, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        using var db = Open();
+        using var transaction = db.BeginTransaction();
+        using var command = Command(db, """
+            INSERT INTO chats VALUES($p0,$p1,$p2,$p3,$p4);
+            INSERT INTO messages(chat,role,text) SELECT $p0,'assistant',$p5 WHERE length($p5)>0;
+            """, chat.Id, chat.Title, chat.Model, chat.Profile, chat.Updated,
+            preset is { Kind: "character", Greeting.Length: > 0 } ? preset.Greeting : "");
+        command.Transaction = transaction;
+        command.ExecuteNonQuery();
+        transaction.Commit();
         return chat;
     }
     public void Rename(string id, string title) => Write("UPDATE chats SET title=$p1 WHERE id=$p0", id, title);
@@ -155,15 +197,52 @@ internal sealed class Storage
         row => new { id = row.GetInt64(0), text = row.GetString(1) });
     public void Remember(string text) => Write("INSERT INTO memories(text) VALUES($p0)", text);
     public void Forget(long id) => Write("DELETE FROM memories WHERE id=$p0", id);
+    private static string RecallQuery(string text)
+    {
+        var words = System.Text.RegularExpressions.Regex.Matches(text.ToLowerInvariant(), @"[\p{L}\p{N}]{3,30}")
+            .Select(match => match.Value).Where(word => word is not
+                ("that" or "this" or "with" or "what" or "please" or "about" or "the" or "and" or "you" or "your" or "was" or "remember" or "tell" or "can" or "had" or "how"))
+            .Distinct().Take(14).Select(word => $"\"{word}\"");
+        return string.Join(" OR ", words);
+    }
+
     public string[] Recall(string text)
     {
-        var words = System.Text.RegularExpressions.Regex.Matches(text.ToLowerInvariant(), @"\p{L}{4,}")
-            .Select(match => match.Value).Where(word => word is not ("that" or "this" or "with" or "what" or "please" or "about"))
-            .Distinct().Take(14).Select(word => $"\"{word}\"").ToArray();
-        if (words.Length == 0) return [];
+        var query = RecallQuery(text);
+        if (query.Length == 0) return [];
         return Read("SELECT m.text FROM memory_search JOIN memories m ON m.id=memory_search.rowid WHERE memory_search MATCH $p0 ORDER BY bm25(memory_search) LIMIT 5",
-            row => row.GetString(0), string.Join(" OR ", words));
+            row => row.GetString(0), query);
     }
+
+    public CharacterNote[] CharacterNotes(string profile) => Read(
+        "SELECT id,text FROM character_notes WHERE profile=$p0 ORDER BY id DESC",
+        row => new CharacterNote(row.GetInt64(0), row.GetString(1)), profile);
+
+    public void RememberCharacter(string profile, string text) =>
+        Write("INSERT INTO character_notes(profile,text) SELECT $p0,$p1 WHERE NOT EXISTS(SELECT 1 FROM character_notes WHERE profile=$p0 AND text=$p1)",
+            profile, text);
+
+    public void ForgetCharacterNote(string profile, long id) =>
+        Write("DELETE FROM character_notes WHERE profile=$p0 AND id=$p1", profile, id);
+
+    public Turn[] RecallCharacterChats(string profile, string currentChat, string input)
+    {
+        var query = RecallQuery(input);
+        var matches = query.Length == 0 ? [] : Read("""
+            SELECT m.id,m.role,substr(m.text,1,460) FROM character_chat_search
+            JOIN messages m ON m.id=character_chat_search.rowid JOIN chats c ON c.id=m.chat
+            WHERE character_chat_search MATCH $p0 AND c.profile=$p1 AND c.id<>$p2
+            ORDER BY bm25(character_chat_search) + CASE m.role WHEN 'user' THEN 0 ELSE 0.2 END,m.id DESC LIMIT 5
+            """, MemoryTurn, query, profile, currentChat);
+        var recent = Read("""
+            SELECT m.id,m.role,substr(m.text,1,460) FROM chats c JOIN messages m ON m.chat=c.id
+            WHERE c.profile=$p0 AND c.id<>$p1 AND m.role='user'
+            ORDER BY m.id DESC LIMIT 3
+            """, MemoryTurn, profile, currentChat);
+        return matches.Concat(recent).DistinctBy(turn => (turn.Role, turn.Text)).Take(6).ToArray();
+    }
+
+    private static Turn MemoryTurn(SqliteDataReader row) => new(row.GetInt64(0), row.GetString(1), row.GetString(2));
 
     public void Backup(string target)
     {

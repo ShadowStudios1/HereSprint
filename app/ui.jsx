@@ -29,6 +29,10 @@ export function Heading({ title, text, actions }) {
   return <div className="heading"><div><h1>{title}</h1>{text && <p>{text}</p>}</div>{actions}</div>;
 }
 
+export function Empty({ icon: Icon, title, text }) {
+  return <div className="empty"><span className="icon-box"><Icon size={23} /></span><h3>{title}</h3><p>{text}</p></div>;
+}
+
 export function HardwarePanel({ hardware, loading = false, refresh }) {
   if (!hardware) return <div className="device-report"><Spin /> {loading ? 'Checking this PC…' : 'Hardware report unavailable'}
     {refresh && <button className="soft" onClick={refresh}>Check again</button>}</div>;
@@ -89,7 +93,7 @@ export function Onboarding({ hardware, catalog, selected, setSelected, busy, ref
             selected={selected.includes(entry.model.id)} status={jobs.find(job => job.id === entry.model.id)?.status}
             recommended={suggested?.model.id === entry.model.id} onSelect={() => toggle(entry.model.id)} />)}</div>
           {!catalog.length && <div className="blank-row"><Spin /> Matching models to your hardware…</div>}
-          <div className="setup-links"><button className="text-btn" onClick={browse}>Browse online <ArrowRight size={15} /></button>
+          <div className="setup-links"><button className="text-btn" onClick={browse}>Search Hugging Face <ArrowRight size={15} /></button>
             <button className="text-btn" onClick={importFile}><Plus size={15} /> Import a GGUF</button></div>
         </div>
         <HardwarePanel hardware={hardware} loading={busy} refresh={refresh} />

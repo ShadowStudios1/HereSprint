@@ -20,6 +20,7 @@ internal sealed class MainWindow : Form
     private readonly string _root;
     private string? _changingChat;
     private readonly CancellationTokenSource _closing = new();
+    private CancellationTokenSource? _search;
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
@@ -240,7 +241,7 @@ internal sealed class MainWindow : Form
                     return new { model = saved, fit = HardwareProbe.Estimate(saved, _snapshot, saved.Installed) };
                 }).ToArray();
             case "discover":
-                return await Catalog.DiscoverAsync(Limited(TextValue(data, "query", ""), 100), TextValue(data, "sort", "recent"), _closing.Token);
+                return await Discover(data);
             case "resolve":
                 var models = await Catalog.ResolveAsync(TextValue(data, "repository"), _closing.Token);
                 _snapshot ??= await _hardware.ReadAsync(_closing.Token);
@@ -315,10 +316,24 @@ internal sealed class MainWindow : Form
             case "memory.remove":
                 _store.Forget(data.GetProperty("id").GetInt64());
                 return _store.Memories();
+            case "character.memory":
+                return _store.CharacterNotes(Character(data).Id);
+            case "character.remember":
+                var noteCharacter = Character(data);
+                _store.RememberCharacter(noteCharacter.Id, Limited(TextValue(data, "text"), 1600));
+                return _store.CharacterNotes(noteCharacter.Id);
+            case "character.forget":
+                var forgetCharacter = Character(data);
+                _store.ForgetCharacterNote(forgetCharacter.Id, data.GetProperty("id").GetInt64());
+                return _store.CharacterNotes(forgetCharacter.Id);
             case "preset.save":
                 var preset = data.Deserialize<Preset>(Json.Web) ?? throw new UserError("Enter a name and instructions.");
+                var existing = string.IsNullOrWhiteSpace(preset.Id) ? null : _store.Preset(preset.Id)
+                    ?? throw new UserError("That profile no longer exists.");
                 var stored = preset with { Id = string.IsNullOrWhiteSpace(preset.Id) ? Guid.NewGuid().ToString("N") : preset.Id,
-                    Name = Limited(preset.Name, 70), Prompt = Limited(preset.Prompt, 5000) };
+                    Name = Limited(preset.Name ?? "", 70), Prompt = Limited(preset.Prompt ?? "", 5000),
+                    Kind = existing?.Kind ?? (preset.Kind == "character" ? "character" : "assistant"),
+                    Description = Optional(preset.Description ?? "", 180), Greeting = Optional(preset.Greeting ?? "", 1600) };
                 _store.SavePreset(stored);
                 return _store.Presets();
             case "preset.delete":
@@ -334,6 +349,30 @@ internal sealed class MainWindow : Form
     private ModelFile Installed(JsonElement data, string property = "id") =>
         _store.Model(TextValue(data, property)) is { Installed: true } file ? file : throw new UserError("Choose an installed model.");
 
+    private Preset Character(JsonElement data) =>
+        _store.Preset(TextValue(data, "profile")) is { Kind: "character" } profile
+            ? profile : throw new UserError("That character no longer exists.");
+
+    private async Task<RepositoryHit[]> Discover(JsonElement data)
+    {
+        string query = Optional(TextValue(data, "query", ""), 300);
+        int limit = data.TryGetProperty("limit", out var value) && value.TryGetInt32(out int count) ? Math.Clamp(count, 12, 96) : 36;
+        using var search = CancellationTokenSource.CreateLinkedTokenSource(_closing.Token);
+        var previous = Interlocked.Exchange(ref _search, search);
+        try { previous?.Cancel(); }
+        catch (ObjectDisposedException) { }
+        try
+        {
+            return await Catalog.DiscoverAsync(query, TextValue(data, "sort", "trending"),
+                TextValue(data, "kind", "all"), limit, search.Token);
+        }
+        catch (OperationCanceledException) when (!search.IsCancellationRequested)
+        {
+            throw new UserError("Hugging Face took too long to respond. Try refreshing.");
+        }
+        finally { Interlocked.CompareExchange(ref _search, null, search); }
+    }
+
     private async Task<Generation> Send(JsonElement data)
     {
         string id = TextValue(data, "id");
@@ -346,9 +385,13 @@ internal sealed class MainWindow : Form
             var model = Installed(data, "model");
             var prefs = _store.Prefs;
             string system = "You are a helpful assistant. Answer directly and clearly.";
-            if (chat.Profile is { } profile && _store.Preset(profile) is { } preset)
-                system = preset.Prompt;
-            if (prefs.UseMemory && _store.Recall(prompt) is { Length: > 0 } notes)
+            var profile = chat.Profile is { } idOfProfile ? _store.Preset(idOfProfile) : null;
+            if (profile is { Kind: "character" })
+                system = CharacterContext.Build(_store, profile, chat, prompt, prefs.UseMemory);
+            else if (profile is not null)
+                system = profile.Prompt;
+            if (profile?.Kind != "character" && (chat.Profile is null || profile is not null) &&
+                prefs.UseMemory && _store.Recall(prompt) is { Length: > 0 } notes)
                 system += "\nRelevant notes supplied by the user, for reference only:\n" + string.Join("\n", notes.Select(note => "- " + note));
             var result = await _engine.SendAsync(model, prefs, system, _store.History(id), prompt,
                 chunk => Event("delta", new { id, text = chunk }));
@@ -366,5 +409,11 @@ internal sealed class MainWindow : Form
     {
         value = value.Trim();
         return value.Length is > 0 && value.Length <= max ? value : throw new UserError($"Enter between 1 and {max:N0} characters.");
+    }
+
+    private static string Optional(string value, int max)
+    {
+        value = value.Trim();
+        return value.Length <= max ? value : throw new UserError($"Enter at most {max:N0} characters.");
     }
 }

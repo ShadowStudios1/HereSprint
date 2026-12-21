@@ -1,4 +1,3 @@
-using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -10,7 +9,7 @@ internal sealed class Catalog
     private const string Hub = "https://huggingface.co";
     private static readonly Regex Repository = new(@"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$");
     private static readonly Regex Revision = new(@"^[a-fA-F0-9]{40}$");
-    private static readonly Regex Quant = new(@"(?i)(?:^|[._-])(IQ[1-4]_[A-Z0-9]+|Q[2-8]_[A-Z0-9_]+|BF16|F16)(?=\.gguf$)");
+    private static readonly Regex Quant = new(@"(?i)(?:^|[._-])((?:(?:TQ|IQ|Q|MXFP)[1-8](?:_[A-Z0-9]+)*)|BF16|F16|F32)(?=\.gguf$)");
     private static readonly Regex ModelId = new(@"^[a-f0-9]{24}$");
 
     public static readonly ModelFile[] Curated =
@@ -30,35 +29,75 @@ internal sealed class Catalog
 
     static Catalog()
     {
-        Public.DefaultRequestHeaders.UserAgent.ParseAdd("HereSprint/0.1");
+        Public.DefaultRequestHeaders.UserAgent.ParseAdd("HereSprint/0.2");
     }
 
-    public static async Task<object[]> DiscoverAsync(string search, string sort, CancellationToken cancel)
+    public static async Task<RepositoryHit[]> DiscoverAsync(string search, string sort, string kind, int limit, CancellationToken cancel)
     {
         var order = sort == "trending" ? "trendingScore" : sort == "downloads" ? "downloads" : "lastModified";
-        var url = $"{Hub}/api/models?filter=gguf&limit=30&sort={order}&direction=-1&search={Uri.EscapeDataString(search.Trim())}";
-        using var data = await GetAsync(url, cancel);
-        return data.RootElement.EnumerateArray()
-            .Where(row => row.TryGetProperty("id", out var id) && Repository.IsMatch(id.GetString() ?? ""))
-            .Select(row => (object)new
+        if (search.Contains('/') && TryRepository(search) is { } exact)
+        {
+            using var single = await GetAsync($"{Hub}/api/models/{SegmentPath(exact)}", cancel);
+            var hit = ReadHit(single.RootElement);
+            return hit is not null && MatchesKind(hit, kind) ? [hit] : [];
+        }
+        var fetchLimit = kind == "standard" ? Math.Min(limit * 2, 180) : limit;
+        var url = $"{Hub}/api/models?filter=gguf&limit={fetchLimit}&sort={order}&direction=-1&search={Uri.EscapeDataString(search.Trim())}";
+        foreach (var field in new[] { "downloads", "trendingScore", "lastModified", "gated", "tags", "pipeline_tag" })
+            url += $"&expand%5B%5D={field}";
+        if (kind == "community")
+        {
+            var lists = await Task.WhenAll(ReadHitsAsync(url + "&filter=uncensored", cancel),
+                ReadHitsAsync(url + "&filter=abliterated", cancel));
+            var merged = lists.SelectMany(list => list).DistinctBy(hit => hit.Id, StringComparer.OrdinalIgnoreCase);
+            return (order switch
             {
-                id = row.GetProperty("id").GetString(),
-                updated = row.TryGetProperty("lastModified", out var date) ? date.GetString() : null,
-                downloads = row.TryGetProperty("downloads", out var count) && count.TryGetInt32(out var number) ? number : 0,
-                community = IsCommunity(row.GetProperty("id").GetString() ?? "")
-            }).ToArray();
+                "downloads" => merged.OrderByDescending(hit => hit.Downloads),
+                "trendingScore" => merged.OrderByDescending(hit => hit.Trending),
+                _ => merged.OrderByDescending(hit => hit.Updated)
+            }).Take(limit).ToArray();
+        }
+        return (await ReadHitsAsync(url, cancel)).Where(hit => MatchesKind(hit, kind)).Take(limit).ToArray();
     }
+
+    private static bool MatchesKind(RepositoryHit hit, string kind) => kind switch
+    {
+        "standard" => !hit.Community,
+        "community" => hit.Community,
+        _ => true
+    };
+
+    private static async Task<RepositoryHit[]> ReadHitsAsync(string url, CancellationToken cancel)
+    {
+        using var data = await GetAsync(url, cancel);
+        return data.RootElement.EnumerateArray().Select(ReadHit).OfType<RepositoryHit>().ToArray();
+    }
+
+    private static RepositoryHit? ReadHit(JsonElement row)
+    {
+        if (!row.TryGetProperty("id", out var key) || key.ValueKind != JsonValueKind.String ||
+            key.GetString() is not { } id || !Repository.IsMatch(id))
+            return null;
+        return new(id,
+            row.TryGetProperty("lastModified", out var date) && date.ValueKind == JsonValueKind.String &&
+            date.TryGetDateTimeOffset(out var updated) ? updated : null,
+            ReadCount(row, "downloads"), ReadCount(row, "trendingScore"), IsCommunity(id, row), IsGated(row),
+            row.TryGetProperty("pipeline_tag", out var task) && task.ValueKind == JsonValueKind.String ? task.GetString() : null);
+    }
+
+    private static long ReadCount(JsonElement row, string field) =>
+        row.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var count) ? count : 0;
+
+    private static bool IsGated(JsonElement row) =>
+        row.TryGetProperty("gated", out var gated) && gated.ValueKind is JsonValueKind.True or JsonValueKind.String;
 
     public static async Task<ModelFile[]> ResolveAsync(string repository, CancellationToken cancel)
     {
-        repository = repository.Trim().TrimEnd('/');
-        if (repository.StartsWith(Hub + "/", StringComparison.OrdinalIgnoreCase))
-            repository = repository[(Hub.Length + 1)..];
-        if (!Repository.IsMatch(repository)) throw new UserError("Enter a Hugging Face model link or publisher/model name.");
+        repository = TryRepository(repository) ?? throw new UserError("Enter a Hugging Face model link or publisher/model name.");
         var encoded = SegmentPath(repository);
         using var info = await GetAsync($"{Hub}/api/models/{encoded}", cancel);
         var root = info.RootElement;
-        if (root.TryGetProperty("gated", out var gated) && gated.ValueKind is JsonValueKind.True or JsonValueKind.String)
+        if (IsGated(root))
             throw new UserError("This repository requires access. Download an approved GGUF file directly from Hugging Face and import it.");
         var revision = root.GetProperty("sha").GetString();
         if (revision is null || !Revision.IsMatch(revision)) throw new UserError("This repository has no downloadable revision.");
@@ -76,11 +115,11 @@ internal sealed class Catalog
             if (hash is null || hash.Length != 64 || !hash.All(Uri.IsHexDigit)) continue;
             var quant = Quant.Match(name).Groups[1].Value;
             files.Add(Make(repository.Split('/')[1], string.IsNullOrEmpty(quant) ? "GGUF" : quant,
-                repository, revision, name, size, hash, license, IsCommunity(repository) ? "community" : "standard"));
+                repository, revision, name, size, hash, license, IsCommunity(repository, root) ? "community" : "standard"));
         }
         if (files.Count == 0) throw new UserError("This repository has no verifiable, single-file GGUF model. Try another model or import a local GGUF.");
         return files.OrderBy(file => file.Label.Equals("Q4_K_M", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
-            .ThenBy(file => file.Bytes).Take(35).ToArray();
+            .ThenBy(file => file.Bytes).DistinctBy(file => file.Id).ToArray();
     }
 
     public static string Url(ModelFile model)
@@ -95,7 +134,27 @@ internal sealed class Catalog
         && file.Split('/').All(segment => segment is not ("" or "." or "..") && !segment.Contains('\\'))
         && !Regex.IsMatch(Path.GetFileName(file), @"(?i)(?:mmproj|projector|\d{5}-of-\d{5}|embed|rerank)");
     private static string SegmentPath(string path) => string.Join('/', path.Split('/').Select(Uri.EscapeDataString));
-    private static bool IsCommunity(string name) => Regex.IsMatch(name, "abliterat|uncensor|heretic|dolphin", RegexOptions.IgnoreCase);
+
+    public static string? TryRepository(string value)
+    {
+        value = value.Trim().TrimEnd('/');
+        if (value.StartsWith("huggingface.co/", StringComparison.OrdinalIgnoreCase)) value = "https://" + value;
+        if (Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme is "https" or "http")
+        {
+            if (!uri.IsDefaultPort || !uri.Host.Equals("huggingface.co", StringComparison.OrdinalIgnoreCase) ||
+                !string.IsNullOrEmpty(uri.UserInfo)) return null;
+            value = string.Join('/', uri.AbsolutePath.Trim('/').Split('/').Take(2));
+        }
+        return Repository.IsMatch(value) ? value : null;
+    }
+
+    private static bool IsCommunity(string id, JsonElement row)
+    {
+        if (Regex.IsMatch(id.Split('/')[1], @"abliterat|uncensor|heretic", RegexOptions.IgnoreCase)) return true;
+        return row.TryGetProperty("tags", out var tags) && tags.ValueKind == JsonValueKind.Array &&
+            tags.EnumerateArray().Any(tag => tag.ValueKind == JsonValueKind.String &&
+                tag.GetString() is "uncensored" or "abliterated" or "abliteration" or "heretic");
+    }
 
     private static ModelFile Make(string name, string label, string repo, string revision, string file, long bytes,
         string? hash, string license, string kind) => new((hash ?? Guid.NewGuid().ToString("N"))[..24], name, label, repo, revision,
