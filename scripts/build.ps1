@@ -9,8 +9,10 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $project = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $project '.build'
 [xml]$projectFile = Get-Content -LiteralPath (Join-Path $project 'native/HereSprint.csproj') -Raw
-$version = [string]($projectFile.Project.PropertyGroup | ForEach-Object { $_.Version } | Where-Object { $_ } | Select-Object -First 1)
-if (-not $version) { throw 'native/HereSprint.csproj is missing a Version value.' }
+$numericVersion = [string]($projectFile.Project.PropertyGroup | ForEach-Object { $_.Version } | Where-Object { $_ } | Select-Object -First 1)
+$displayVersion = [string]($projectFile.Project.PropertyGroup | ForEach-Object { $_.InformationalVersion } | Where-Object { $_ } | Select-Object -First 1)
+if (-not $numericVersion) { throw 'native/HereSprint.csproj is missing a Version value.' }
+$version = if ($displayVersion) { $displayVersion } else { $numericVersion }
 $release = Join-Path $project "release/v$version"
 New-Item -ItemType Directory -Force -Path $build,$release | Out-Null
 
@@ -132,7 +134,7 @@ try {
     $commands | Set-Content -LiteralPath $uninstall -Encoding utf8
     $suffix = if ($IncludeCuda) { '-CUDA' } else { '' }
     $setup = Join-Path $release "HereSprint-$version-windows-x64$suffix-setup.exe"
-    & $compiler /V3 "/DPAYLOAD=$payload" "/DSETUP=$setup" "/DVERSION=$version" "/DWEBVIEW=$webview" "/DVCREDIST=$vc" "/DUNINSTALL_FILES=$uninstall" "/DAPPICON=$(Join-Path $project 'native/HereSprint.ico')" 'installer/HereSprint.nsi'
+    & $compiler /V3 "/DPAYLOAD=$payload" "/DSETUP=$setup" "/DVERSION=$version" "/DNUMVERSION=$numericVersion" "/DWEBVIEW=$webview" "/DVCREDIST=$vc" "/DUNINSTALL_FILES=$uninstall" "/DAPPICON=$(Join-Path $project 'native/HereSprint.ico')" 'installer/HereSprint.nsi'
     Assert-Exited 'Building the installer'
 
     $artifacts = @($setup)
