@@ -21,10 +21,12 @@ internal sealed class Updater : IDisposable
     private readonly SemaphoreSlim _check = new(1, 1);
     private readonly object _sync = new();
     private UpdateState _state = new("idle", null, 0, 0);
+    private DateTimeOffset? _lastChecked;
     private string? _setupPath;
     private string? _expectedHash;
 
-    internal sealed record UpdateState(string Status, string? Version, int Progress, long Size, string? Name = null);
+    internal sealed record UpdateState(string Status, string? Version, int Progress, long Size, string? Name = null,
+        DateTimeOffset? LastChecked = null, string? Error = null);
 
     public Updater(string root, Action<string, object> emit, Action<Exception> log)
     {
@@ -51,6 +53,13 @@ internal sealed class Updater : IDisposable
         _ = Task.Run(RunAsync);
     }
 
+    public async Task CheckNowAsync()
+    {
+        UpdateState current = State;
+        if (current.Status is "downloading" or "installing" or "ready") return;
+        await CheckAsync(_closing.Token);
+    }
+
     private async Task RunAsync()
     {
         try
@@ -63,25 +72,54 @@ internal sealed class Updater : IDisposable
         catch (OperationCanceledException) when (_closing.IsCancellationRequested) { }
     }
 
+    private void Publish(string status, string? version = null, int progress = 0, long size = 0, string? name = null,
+        bool touch = false, string? error = null, DateTimeOffset? lastChecked = null)
+    {
+        UpdateState state;
+        lock (_sync)
+        {
+            if (touch) _lastChecked = DateTimeOffset.UtcNow;
+            if (lastChecked is not null) _lastChecked = lastChecked;
+            state = new UpdateState(status, version, progress, size, name, _lastChecked, error);
+            _state = state;
+        }
+        _emit("update.state", state);
+    }
+
     private async Task CheckAsync(CancellationToken cancel)
     {
         if (!await _check.WaitAsync(0, cancel)) return;
         try
         {
+            UpdateState current = State;
+            if (current.Status is "downloading" or "installing") return;
             lock (_sync)
             {
                 if (_setupPath is not null && File.Exists(_setupPath)) return;
             }
+            Publish("checking", touch: false);
             using var request = new HttpRequestMessage(HttpMethod.Get, LatestUrl);
             using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel);
-            if (!response.IsSuccessStatusCode) return;
+            if (!response.IsSuccessStatusCode)
+            {
+                Publish("error", touch: true, error: "GitHub returned an error.");
+                return;
+            }
             await using var stream = await response.Content.ReadAsStreamAsync(cancel);
             using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancel);
             var root = document.RootElement;
             string? tag = root.TryGetProperty("tag_name", out var tagValue) && tagValue.ValueKind == JsonValueKind.String
                 ? tagValue.GetString() : null;
-            if (!TryParseVersion(tag, out var version) || !IsNewer(version, CurrentVersion())) return;
-            if (!root.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array) return;
+            if (!TryParseVersion(tag, out var version) || !IsNewer(version, CurrentVersion()))
+            {
+                Publish("idle", touch: true);
+                return;
+            }
+            if (!root.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array)
+            {
+                Publish("error", touch: true, error: "The release has no assets.");
+                return;
+            }
             string? setupName = null, setupUrl = null, sumsUrl = null;
             long setupSize = 0;
             foreach (var asset in assets.EnumerateArray())
@@ -98,16 +136,28 @@ internal sealed class Updater : IDisposable
                     setupSize = asset.TryGetProperty("size", out var sizeValue) && sizeValue.TryGetInt64(out long size) ? size : 0;
                 }
             }
-            if (setupName is null || setupUrl is null || sumsUrl is null) return;
+            if (setupName is null || setupUrl is null || sumsUrl is null)
+            {
+                Publish("error", touch: true, error: "The release is missing updater files.");
+                return;
+            }
             string sums;
             using (var sumRequest = new HttpRequestMessage(HttpMethod.Get, sumsUrl))
             using (var sumResponse = await _client.SendAsync(sumRequest, cancel))
             {
-                if (!sumResponse.IsSuccessStatusCode) return;
+                if (!sumResponse.IsSuccessStatusCode)
+                {
+                    Publish("error", touch: true, error: "Could not read the release checksum.");
+                    return;
+                }
                 sums = await sumResponse.Content.ReadAsStringAsync(cancel);
             }
             string? expected = ChecksumFor(sums, setupName);
-            if (expected is null) return;
+            if (expected is null)
+            {
+                Publish("error", touch: true, error: "The release checksum is missing.");
+                return;
+            }
             string directory = Path.Combine(_root, "updates");
             Directory.CreateDirectory(directory);
             string destination = Path.Combine(directory, setupName);
@@ -116,18 +166,18 @@ internal sealed class Updater : IDisposable
             {
                 _expectedHash = expected;
                 lock (_sync) _setupPath = destination;
-                SetState(new UpdateState("ready", versionText, 100, new FileInfo(destination).Length, setupName));
+                Publish("ready", versionText, 100, new FileInfo(destination).Length, setupName, touch: true);
                 return;
             }
             if (File.Exists(destination)) File.Delete(destination);
             string part = destination + ".part";
             if (File.Exists(part)) File.Delete(part);
-            SetState(new UpdateState("downloading", versionText, 0, setupSize, setupName));
+            Publish("downloading", versionText, 0, setupSize, setupName);
             using (var download = await _client.GetAsync(setupUrl, HttpCompletionOption.ResponseHeadersRead, cancel))
             {
                 if (!download.IsSuccessStatusCode)
                 {
-                    SetState(new UpdateState("idle", null, 0, 0));
+                    Publish("error", touch: true, error: "The update download could not start.");
                     return;
                 }
                 long total = download.Content.Headers.ContentLength is { } length and > 0 ? length : setupSize;
@@ -145,33 +195,34 @@ internal sealed class Updater : IDisposable
                     {
                         last = watch.ElapsedMilliseconds;
                         int percent = total > 0 ? (int)Math.Clamp(received * 100 / total, 0, 99) : 0;
-                        SetState(new UpdateState("downloading", versionText, percent, total, setupName));
+                        Publish("downloading", versionText, percent, total, setupName);
                     }
                 }
             }
             if (!await HashMatchesAsync(part, expected, cancel))
             {
                 File.Delete(part);
-                SetState(new UpdateState("idle", null, 0, 0));
+                Publish("error", touch: true, error: "The update checksum did not match.");
                 return;
             }
             File.Move(part, destination, true);
             _expectedHash = expected;
             lock (_sync) _setupPath = destination;
-            SetState(new UpdateState("ready", versionText, 100, new FileInfo(destination).Length, setupName));
+            Publish("ready", versionText, 100, new FileInfo(destination).Length, setupName, touch: true);
         }
         catch (OperationCanceledException) when (_closing.IsCancellationRequested) { }
-        catch (HttpRequestException) { }
-        catch (TaskCanceledException) { }
-        catch (IOException) { }
-        catch (JsonException) { }
+        catch (HttpRequestException) { Publish("error", touch: true, error: "The update server could not be reached."); }
+        catch (TaskCanceledException) { Publish("error", touch: true, error: "The update check timed out."); }
+        catch (IOException) { Publish("error", touch: true, error: "The update check could not finish."); }
+        catch (JsonException) { Publish("error", touch: true, error: "GitHub sent an unreadable update response."); }
         catch (Exception error)
         {
             _log(error);
+            Publish("error", touch: true, error: "The update check failed.");
         }
         finally
         {
-            _check.Release();
+            if (!_closing.IsCancellationRequested) _check.Release();
         }
     }
 
@@ -217,15 +268,9 @@ internal sealed class Updater : IDisposable
             _log(error);
             return false;
         }
-        var current = State;
-        SetState(current with { Status = "installing" });
+        UpdateState current = State;
+        Publish("installing", current.Version, current.Progress, current.Size, current.Name);
         return true;
-    }
-
-    private void SetState(UpdateState state)
-    {
-        lock (_sync) _state = state;
-        _emit("update.state", state);
     }
 
     internal static bool TryParseVersion(string? tag, out Version version)
@@ -241,6 +286,9 @@ internal sealed class Updater : IDisposable
     }
 
     internal static bool IsNewer(Version candidate, Version current) => candidate > current;
+
+    internal static bool NeedsUpdate(string? latestTag, Version current, out Version version) =>
+        TryParseVersion(latestTag, out version) && IsNewer(version, current);
 
     internal static string? ChecksumFor(string sums, string fileName)
     {

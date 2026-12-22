@@ -374,6 +374,9 @@ internal sealed class MainWindow : Form
                 if (!_updater.Install()) throw new UserError("The update installer is not ready yet.");
                 BeginInvoke(Close);
                 return true;
+            case "update.check":
+                await _updater.CheckNowAsync();
+                return _updater.State;
             case "settings":
                 var prefs = data.Deserialize<Preferences>(Json.Web) ?? new Preferences();
                 _store.Put("prefs", prefs with { Context = prefs.Context == 0 ? 0 : Math.Clamp(prefs.Context, 512, Preferences.MaxContextTokens),

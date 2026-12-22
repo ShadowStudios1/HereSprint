@@ -52,6 +52,7 @@ function App() {
   const [stage, setStage] = useState('');
   const [notice, setNotice] = useState(null);
   const [sidebar, setSidebar] = useState(true);
+  const [effortOpen, setEffortOpen] = useState(false);
   const [dialog, setDialog] = useState(null);
   const [working, setWorking] = useState(false);
   const autoStart = useRef(false);
@@ -233,11 +234,20 @@ function App() {
         event.preventDefault();
         act(() => newChat());
       }
-      if (event.key === 'Escape') setDialog(null);
+      if (event.key === 'Escape') { setDialog(null); setEffortOpen(false); }
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
   }, [booted, pending, act]);
+
+  useEffect(() => {
+    if (!effortOpen) return;
+    const close = event => {
+      if (!event.target.closest('.effort-popup') && !event.target.closest('.effort-trigger')) setEffortOpen(false);
+    };
+    document.addEventListener('pointerdown', close);
+    return () => document.removeEventListener('pointerdown', close);
+  }, [effortOpen]);
 
   async function send(event) {
     event?.preventDefault();
@@ -379,12 +389,14 @@ function App() {
             </div>)}
           </div>
           <div className="offline"><span className="status-dot ready" /> Runs on this PC</div>
+          <UpdateCenter update={state.update} onCheck={() => act(() => call('update.check'))}
+            onInstall={() => act(() => call('update.install'))} />
         </aside>
         <main className="workspace">
           <header className="topbar"><div className="topbar-start">
             <Tool label={sidebar ? 'Hide sidebar' : 'Show sidebar'} icon={List} onClick={() => setSidebar(s => !s)} />
             <span>{page === 'chat' && character ? character.name : pages.find(item => item[0] === page)?.[1]}</span></div>
-            <div className="topbar-end"><UpdatePill update={state.update} act={act} /><ActiveLabel active={active} stage={stage} />
+            <div className="topbar-end"><ActiveLabel active={active} stage={stage} />
               {page === 'agent' && <div ref={setAgentToolbar} />}
               {page === 'chat' && rootChat && <div className="topbar-tools">
                 {character && <Tool icon={BookmarkSimple} label={'Open ' + character.name + '’s memory'}
@@ -442,18 +454,29 @@ function App() {
                     }
                   }} />
                 <div className="composer-controls">
-                  <select aria-label="Model for chat" disabled={!installed.length || !!pending || working} value={model?.id || ''}
-                    onChange={event => setModelId(event.target.value)}>
-                    {!installed.length && <option value="">No model selected</option>}
-                    {installed.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
-                  </select>
+                  <div className="composer-pick">
+                    <select aria-label="Model for chat" disabled={!installed.length || !!pending || working} value={model?.id || ''}
+                      onChange={event => { setModelId(event.target.value); setEffortOpen(false); }}>
+                      {!installed.length && <option value="">No model selected</option>}
+                      {installed.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
+                    </select>
+                    {effortLevels.length > 0 && <button type="button" className={'effort-trigger' + (effortOpen ? ' open' : '')}
+                      aria-haspopup="dialog" aria-expanded={effortOpen} disabled={!model || working}
+                      title="Set reasoning effort" onClick={() => setEffortOpen(open => !open)}>
+                      <SlidersHorizontal size={14} /><span>{effortTitle(prefs?.reasoningEffort || 'medium')}</span>
+                    </button>}
+                  </div>
                   {pending ? <button type="button" className="send stop" aria-label="Stop generation" onClick={() => act(() => call('chat.stop'))}>
                     <Square weight="fill" size={15} /></button> : <button className="send" type="submit" aria-label="Send message"
                       disabled={!draft.trim() || !model || working}><ArrowUp weight="bold" size={20} /></button>}
                 </div>
+                {effortOpen && effortLevels.length > 0 && <div className="effort-popup" role="dialog" aria-label="Reasoning effort">
+                  <div className="effort-popup-head"><span>Reasoning effort</span><strong>{effortTitle(prefs?.reasoningEffort || 'medium')}</strong></div>
+                  <EffortSlider levels={effortLevels} value={prefs?.reasoningEffort || 'medium'}
+                    disabled={!model || working} onCommit={setEffort} />
+                  <p className="effort-hint">Higher effort lets supported models think longer before answering.</p>
+                </div>}
               </form>
-              {effortLevels.length > 0 && <EffortSlider levels={effortLevels} value={prefs?.reasoningEffort || 'medium'}
-                disabled={!model || working} onCommit={setEffort} />}
               <span className="composer-note">Your chats stay on this PC.</span>
             </div>
           </section>}
@@ -550,20 +573,45 @@ function Bubble({ turn, character, remember, branch, notify, waiting, streaming,
   </article>;
 }
 
-function UpdatePill({ update, act }) {
-  if (!update || !['downloading', 'ready', 'installing'].includes(update.status)) return null;
-  if (update.status === 'ready') return <button type="button" className="update-pill ready"
-    title={'Install HereSprint ' + update.version + ' and close the app'} onClick={() => act(() => call('update.install'))}>
-    <DownloadSimple size={15} weight="bold" /><span>{update.version}</span>
-  </button>;
-  if (update.status === 'installing') return <span className="update-pill" title="Starting the installer">
-    <DownloadSimple size={15} /><span>Installing…</span>
-  </span>;
-  const percent = Math.max(0, Math.min(100, update.progress || 0));
-  return <span className="update-pill" title={'Downloading HereSprint ' + update.version}>
-    <span className="update-ring" style={{ '--p': percent + '%' }} aria-hidden="true"><DownloadSimple size={12} /></span>
-    <span>{percent}%</span>
-  </span>;
+function effortTitle(value) {
+  return String(value || 'medium').charAt(0).toUpperCase() + String(value || 'medium').slice(1);
+}
+
+function formatLastChecked(value) {
+  if (!value) return 'Not checked yet';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return 'Not checked yet';
+  const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return date.toDateString() === new Date().toDateString() ? 'Last check ' + time
+    : 'Last check ' + date.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + time;
+}
+
+function UpdateCenter({ update, onCheck, onInstall }) {
+  const status = update?.status || 'idle';
+  const percent = Math.max(0, Math.min(100, update?.progress || 0));
+  const busy = ['checking', 'downloading', 'installing'].includes(status);
+  const label = status === 'checking' ? 'Checking for updates…' :
+    status === 'downloading' ? 'Downloading v' + update.version + ' · ' + percent + '%' :
+    status === 'ready' ? 'Install v' + update.version :
+    status === 'installing' ? 'Starting installer…' :
+    status === 'error' ? 'Update check failed' : 'Up to date';
+  const detail = formatLastChecked(update?.lastChecked);
+  return <div className="update-center" aria-live="polite">
+    <button type="button" className={'update-main ' + status} disabled={busy}
+      title={(status === 'ready' ? 'Close HereSprint and open the installer' : update?.error || 'Check GitHub for the latest version')}
+      onClick={status === 'ready' ? onInstall : onCheck}>
+      {status === 'downloading' ? <span className="update-ring" style={{ '--p': percent + '%' }} aria-hidden="true">
+        <DownloadSimple size={12} /></span> : busy ? <Spin size={15} /> :
+        <DownloadSimple size={15} weight={status === 'ready' ? 'bold' : 'regular'} />}
+      <span>{label}</span>
+    </button>
+    {status === 'downloading' && <div className="update-progress"><span style={{ width: percent + '%' }} /></div>}
+    <div className="update-meta">
+      <span title={detail}>{detail}</span>
+      <button type="button" className="text-btn update-check" disabled={busy || status === 'ready'}
+        title="Check for updates now" onClick={onCheck}><Repeat size={13} /> Check</button>
+    </div>
+  </div>;
 }
 
 function EffortSlider({ levels, value, onCommit, disabled }) {
@@ -576,20 +624,17 @@ function EffortSlider({ levels, value, onCommit, disabled }) {
     setDraft(next);
     if (next.toLowerCase() !== String(value).toLowerCase()) onCommit(next);
   };
-  return <div className="effort-bar" role="group" aria-label="Reasoning effort">
-    <span className="effort-title">Reasoning effort</span>
-    <div className="effort-control">
-      <div className="effort-range" style={{ '--effort': percent + '%' }}>
-        <input type="range" min="0" max={levels.length - 1} step="1" value={index} disabled={disabled}
-          aria-label="Reasoning effort" aria-valuetext={levels[index]}
-          onChange={event => setDraft(levels[Number(event.target.value)])}
-          onPointerUp={() => commit(draft)} onKeyUp={() => commit(draft)} onTouchEnd={() => commit(draft)} onBlur={() => commit(draft)} />
-        <div className="effort-ticks" aria-hidden="true">{levels.map((level, i) => <span key={level}
-          className={i <= index ? 'on' : ''} style={{ left: levels.length > 1 ? (i * 100 / (levels.length - 1)) + '%' : '50%' }} />)}</div>
-      </div>
-      <div className="effort-labels">{levels.map((level, i) => <button type="button" key={level} disabled={disabled}
-        className={i === index ? 'on' : ''} onClick={() => commit(level)}>{level}</button>)}</div>
+  return <div className="effort-slider" role="group" aria-label="Reasoning effort options">
+    <div className="effort-range" style={{ '--effort': percent + '%' }}>
+      <input type="range" min="0" max={levels.length - 1} step="1" value={index} disabled={disabled}
+        aria-label="Reasoning effort" aria-valuetext={levels[index]}
+        onChange={event => setDraft(levels[Number(event.target.value)])}
+        onPointerUp={() => commit(draft)} onKeyUp={() => commit(draft)} onTouchEnd={() => commit(draft)} onBlur={() => commit(draft)} />
+      <div className="effort-ticks" aria-hidden="true">{levels.map((level, i) => <span key={level}
+        className={i <= index ? 'on' : ''} style={{ left: levels.length > 1 ? (i * 100 / (levels.length - 1)) + '%' : '50%' }} />)}</div>
     </div>
+    <div className="effort-labels">{levels.map((level, i) => <button type="button" key={level} disabled={disabled}
+      className={i === index ? 'on' : ''} onClick={() => commit(level)}>{level}</button>)}</div>
   </div>;
 }
 

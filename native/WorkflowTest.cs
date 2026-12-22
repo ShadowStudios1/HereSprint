@@ -51,9 +51,11 @@ internal static class WorkflowTest
                 Inference.PreferredReasoningEffort([], "medium", false) is not null ||
                 Inference.PreferredReasoningEffort([], "medium", true) != "none")
                 throw new InvalidOperationException("The reasoning effort selection did not respect the template capabilities.");
-            if (!Updater.TryParseVersion("v0.1.1", out var updateVersion) ||
-                updateVersion != new Version(0, 1, 1, 0) || Updater.IsNewer(new Version(0, 1, 1, 0), Updater.CurrentVersion()) ||
-                !Updater.IsNewer(new Version(0, 1, 2, 0), new Version(0, 1, 1, 0)) ||
+            if (!Updater.TryParseVersion("v0.1.2", out var updateVersion) ||
+                updateVersion != new Version(0, 1, 2, 0) || Updater.IsNewer(new Version(0, 1, 2, 0), Updater.CurrentVersion()) ||
+                !Updater.IsNewer(new Version(0, 1, 5, 0), new Version(0, 1, 2, 0)) ||
+                !Updater.NeedsUpdate("v0.1.5", new Version(0, 1, 2, 0), out _) ||
+                Updater.NeedsUpdate("v0.1.2", new Version(0, 1, 2, 0), out _) ||
                 Updater.ChecksumFor("abc  HereSprint-0.1.1-windows-x64-setup.exe\n",
                     "HereSprint-0.1.1-windows-x64-setup.exe") is not null)
                 throw new InvalidOperationException("The updater version or checksum parsing failed.");
