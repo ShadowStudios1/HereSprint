@@ -29,6 +29,10 @@ Open **Characters → New character** and enter a name and personality. An optio
 
 Each character's notes and conversation recall are scoped to that character. The **Memory** item in the main sidebar is the general assistant's separate memory. Deleting a character removes their saved notes while keeping their old conversations.
 
+With chat memory enabled, every three completed exchanges create a character-only checkpoint with conversation excerpts and details stated by the user. See those checkpoints on the character's **Memory** page. The **All**, **Chat**, **Agent**, and **Characters** filters in Recent chats let you switch views. The Characters view groups conversations by character.
+
+Upload a profile picture or use a public HTTPS image link. Linked photos refresh when displayed. Windows encrypts the local copy for the current account so it can be shown if the original is unavailable. Open **Characters and agents** to create a custom Agent profile with its own picture and instructions.
+
 ## Performance and accessibility
 
 Choose **Settings → Performance mode → Performance** to prioritize GPU offload. The next reply uses the updated engine settings. Performance mode uses a shorter automatic context for hybrid loads, and recovery can retry with more VRAM headroom or use CPU. Prompt-lookup acceleration is an optional experiment for a compatible discrete GPU. The speed gain depends on the model, hardware, and prompt.
@@ -39,7 +43,7 @@ If the latest reply reaches the token limit, select **Continue response** to add
 
 In **Settings**, **Conversation window** in Automatic mode adapts to detected memory and the model's supported context. Choosing a fixed window requests that exact size. **Automatic reply length** adapts the generation limit to the loaded context. A manual reply length sets an upper limit, with the prompt and history sharing the same window. Performance reports the active context and capped replies show their generation budget.
 
-When a local model returns a reasoning trace, expand **Model thinking** above the reply to read it. The section starts collapsed. The answer and its copy button use the model's final text. For models that expose reasoning effort levels, an effort button appears beside the model picker. Click it to open a compact popup slider and choose a level for new replies without taking extra space in the chat.
+When a local model returns a reasoning trace, expand **Model thinking** above the reply to read it. Use the reasoning effort control next to the model to adjust the thinking budget. Higher effort gives compatible models more room to deliberate. The model can answer early and HereSprint still interrupts repeating reasoning. The prompt, reasoning, and answer share the available generation window.
 
 **Model library → Recommended for this PC** includes a dedicated uncensored section and checks for recently updated Hugging Face GGUF files that fit the detected memory and storage. Curated choices are still available when the live catalog is unavailable.
 

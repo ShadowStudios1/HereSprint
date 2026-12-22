@@ -3,12 +3,14 @@ import { createPortal } from 'react-dom';
 import { ArrowUp, FileText, FolderOpen, Plus, ShieldCheck, Square, TerminalWindow } from '@phosphor-icons/react';
 import { call, subscribe } from './native';
 import { MarkdownReply } from './markdown';
+import { CharacterBadge } from './characters';
 
-export function Agent({ visible, models, activeModel, toolbar, selection, onChatId, onWorking }) {
+export function Agent({ visible, models, activeModel, toolbar, selection, onChatId, onWorking, profiles = [] }) {
   const [chatId, setChatId] = useState('');
   const [opening, setOpening] = useState(false);
   const [folder, setFolder] = useState('');
   const [model, setModel] = useState('');
+  const [profile, setProfile] = useState('');
   const [access, setAccess] = useState('review');
   const [prompt, setPrompt] = useState('');
   const [turns, setTurns] = useState([]);
@@ -22,6 +24,7 @@ export function Agent({ visible, models, activeModel, toolbar, selection, onChat
   const scroll = useRef(null);
   const follow = useRef(true);
   const selected = models.find(item => item.id === model) || activeModel || models[0];
+  const custom = profiles.find(item => item.id === profile);
   const project = folder.split(/[\\/]/).pop();
   const canSend = folder && selected && prompt.trim() && !working && !opening;
 
@@ -29,6 +32,7 @@ export function Agent({ visible, models, activeModel, toolbar, selection, onChat
     if (!selection) return;
     let current = true;
     const chat = selection.chat;
+    setProfile(chat?.profile || selection.profile || '');
     setError('');
     setTurns([]);
     setPrompt('');
@@ -93,7 +97,7 @@ export function Agent({ visible, models, activeModel, toolbar, selection, onChat
     setWorking(true);
     onWorking(true);
     try {
-      const result = await call('agent.start', { id: chatId, model: selected.id, prompt: task, access });
+      const result = await call('agent.start', { id: chatId, model: selected.id, prompt: task, access, profile });
       setChatId(result.chat.id);
       onChatId(result.chat.id);
       updateLast(() => result.turn);
@@ -132,7 +136,8 @@ export function Agent({ visible, models, activeModel, toolbar, selection, onChat
       follow.current = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 80;
     }}>
       {turns.length === 0 ? <div className="chat-hero agent-hero">
-        <div className="agent-emblem"><TerminalWindow size={33} weight="duotone" /></div>
+        {custom ? <CharacterBadge character={custom} className="character-hero-avatar" /> :
+          <div className="agent-emblem"><TerminalWindow size={33} weight="duotone" /></div>}
         <h2>{opening ? 'Opening Agent chat…' : project ? 'Work in ' + project : 'What are we building?'}</h2>
         {!opening && <p>{project ? 'Ask a question about this project or request a file change.' : 'Choose a project folder to get started.'}</p>}
       </div> : <div className="agent-thread">{turns.map((turn, index) => {
@@ -141,6 +146,7 @@ export function Agent({ visible, models, activeModel, toolbar, selection, onChat
         return <article key={index} className="agent-turn">
           <p className="agent-request">{turn.prompt}</p>
           <div className="agent-reply">
+            {custom && <div className="agent-profile-label"><CharacterBadge character={custom} />{custom.name}</div>}
             <details className="agent-activity">
               <summary>{current ? 'Working' : turn.stopped ? 'Stopped after' : 'Worked for'}{' '}
                 {elapsed >= 60 ? Math.floor(elapsed / 60) + 'm ' : ''}{elapsed % 60}s · {turn.items.length} events</summary>
@@ -206,6 +212,11 @@ export function Agent({ visible, models, activeModel, toolbar, selection, onChat
               {!models.length && <option value="">Install a model</option>}
               {models.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
             </select>
+            {profiles.length > 0 && <select aria-label="Agent profile" disabled={working || opening || !!chatId}
+              value={custom?.id || ''} onChange={e => setProfile(e.target.value)}>
+              <option value="">Default agent</option>
+              {profiles.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+            </select>}
           </div>
           {working ? <button type="button" className="soft" aria-label="Stop agent" onClick={() => perform(() => call('agent.stop'))}>
             <Square size={17} weight="fill" /></button> :

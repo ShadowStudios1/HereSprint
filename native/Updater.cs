@@ -11,14 +11,13 @@ namespace HereSprint;
 internal sealed class Updater : IDisposable
 {
     private const string LatestUrl = "https://api.github.com/repos/ShadowStudios1/HereSprint/releases/latest";
+    private const long MaxSetupBytes = 1024L * 1024 * 1024;
     private readonly string _root;
     private readonly Action<string, object> _emit;
     private readonly Action<Exception> _log;
     private readonly CancellationTokenSource _closing = new();
-    private readonly HttpClient _client = new(new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(15) })
-    {
-        Timeout = TimeSpan.FromMinutes(30)
-    };
+    private readonly HttpClient _client;
+    private readonly ParsedVersion _current;
     private readonly SemaphoreSlim _check = new(1, 1);
     private readonly object _sync = new();
     private UpdateState _state = new("idle", null, 0, 0);
@@ -29,12 +28,18 @@ internal sealed class Updater : IDisposable
     internal sealed record UpdateState(string Status, string? Version, int Progress, long Size, string? Name = null,
         DateTimeOffset? LastChecked = null, string? Error = null);
 
-    public Updater(string root, Action<string, object> emit, Action<Exception> log)
+    public Updater(string root, Action<string, object> emit, Action<Exception> log,
+        HttpMessageHandler? transport = null, ParsedVersion? current = null)
     {
         _root = root;
         _emit = emit;
         _log = log;
-        _client.DefaultRequestHeaders.UserAgent.ParseAdd("HereSprint/" + CurrentVersion().ToDisplayString());
+        _current = current ?? CurrentVersion();
+        _client = new HttpClient(transport ?? new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(15) })
+        {
+            Timeout = TimeSpan.FromMinutes(30)
+        };
+        _client.DefaultRequestHeaders.UserAgent.ParseAdd("HereSprint/" + _current.ToDisplayString());
         _client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
     }
 
@@ -59,7 +64,7 @@ internal sealed class Updater : IDisposable
     public async Task CheckNowAsync()
     {
         UpdateState current = State;
-        if (current.Status is "downloading" or "installing" or "ready") return;
+        if (current.Status is "downloading" or "installing") return;
         await CheckAsync(_closing.Token);
     }
 
@@ -113,7 +118,7 @@ internal sealed class Updater : IDisposable
             var root = document.RootElement;
             string? tag = root.TryGetProperty("tag_name", out var tagValue) && tagValue.ValueKind == JsonValueKind.String
                 ? tagValue.GetString() : null;
-            if (!TryParseVersion(tag, out var version) || !IsNewer(version, CurrentVersion()))
+            if (!TryParseVersion(tag, out var version) || !IsNewer(version, _current))
             {
                 Publish("idle", touch: true);
                 return;
@@ -123,23 +128,23 @@ internal sealed class Updater : IDisposable
                 Publish("error", touch: true, error: "The release has no assets.");
                 return;
             }
+            string wantedSetup = $"HereSprint-{version.ToDisplayString()}-windows-x64-setup.exe";
             string? setupName = null, setupUrl = null, sumsUrl = null;
             long setupSize = 0;
             foreach (var asset in assets.EnumerateArray())
             {
                 string? name = asset.TryGetProperty("name", out var nameValue) ? nameValue.GetString() : null;
                 string? url = asset.TryGetProperty("browser_download_url", out var urlValue) ? urlValue.GetString() : null;
-                if (name is null || url is null) continue;
+                if (name is null || url is null || !IsReleaseAsset(url, tag!, name)) continue;
                 if (name.Equals("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase)) sumsUrl = url;
-                if (name.EndsWith("-windows-x64-setup.exe", StringComparison.OrdinalIgnoreCase) &&
-                    !name.Contains("-CUDA-", StringComparison.OrdinalIgnoreCase))
+                if (name.Equals(wantedSetup, StringComparison.OrdinalIgnoreCase))
                 {
                     setupName = Path.GetFileName(name);
                     setupUrl = url;
                     setupSize = asset.TryGetProperty("size", out var sizeValue) && sizeValue.TryGetInt64(out long size) ? size : 0;
                 }
             }
-            if (setupName is null || setupUrl is null || sumsUrl is null)
+            if (setupName is null || setupUrl is null || sumsUrl is null || setupSize is <= 0 or > MaxSetupBytes)
             {
                 Publish("error", touch: true, error: "The release is missing updater files.");
                 return;
@@ -153,7 +158,13 @@ internal sealed class Updater : IDisposable
                     Publish("error", touch: true, error: "Could not read the release checksum.");
                     return;
                 }
-                sums = await sumResponse.Content.ReadAsStringAsync(cancel);
+                if (sumResponse.Content.Headers.ContentLength is > 65536)
+                    throw new IOException("Unexpected checksum file size.");
+                using var reader = new StreamReader(await sumResponse.Content.ReadAsStreamAsync(cancel));
+                char[] manifest = new char[65537];
+                int count = await reader.ReadBlockAsync(manifest, cancel);
+                if (count >= manifest.Length) throw new IOException("Unexpected checksum file size.");
+                sums = new string(manifest, 0, count);
             }
             string? expected = ChecksumFor(sums, setupName);
             if (expected is null)
@@ -183,7 +194,9 @@ internal sealed class Updater : IDisposable
                     Publish("error", touch: true, error: "The update download could not start.");
                     return;
                 }
-                long total = download.Content.Headers.ContentLength is { } length and > 0 ? length : setupSize;
+                if (download.Content.Headers.ContentLength is { } returnedLength && returnedLength != setupSize)
+                    throw new IOException("Unexpected update installer size.");
+                long total = setupSize;
                 await using var output = new FileStream(part, FileMode.Create, FileAccess.Write, FileShare.None, 65536, true);
                 await using var input = await download.Content.ReadAsStreamAsync(cancel);
                 byte[] buffer = new byte[65536];
@@ -192,8 +205,9 @@ internal sealed class Updater : IDisposable
                 int read;
                 while ((read = await input.ReadAsync(buffer, cancel)) > 0)
                 {
-                    await output.WriteAsync(buffer.AsMemory(0, read), cancel);
                     received += read;
+                    if (received > setupSize) throw new IOException("Unexpected update installer size.");
+                    await output.WriteAsync(buffer.AsMemory(0, read), cancel);
                     if (watch.ElapsedMilliseconds - last >= 220)
                     {
                         last = watch.ElapsedMilliseconds;
@@ -201,6 +215,7 @@ internal sealed class Updater : IDisposable
                         Publish("downloading", versionText, percent, total, setupName);
                     }
                 }
+                if (received != setupSize) throw new IOException("Incomplete update installer.");
             }
             if (!await HashMatchesAsync(part, expected, cancel))
             {
@@ -238,13 +253,18 @@ internal sealed class Updater : IDisposable
             setup = _setupPath;
             expected = _expectedHash;
         }
-        if (setup is null || expected is null || !File.Exists(setup)) return false;
-        if (ComputeHash(setup) != expected) return false;
+        if (setup is null || expected is null || !File.Exists(setup) || ComputeHash(setup) != expected)
+        {
+            lock (_sync) { _setupPath = null; _expectedHash = null; }
+            Publish("error", touch: true, error: "Check for updates again to get a verified installer.");
+            return false;
+        }
         string quoted = setup.Replace("'", "''");
         int pid = Environment.ProcessId;
         string script = "$ErrorActionPreference='SilentlyContinue';" +
             $"$deadline=(Get-Date).AddSeconds(25);" +
             $"while ((Get-Process -Id {pid} -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {{ Start-Sleep -Milliseconds 200 }};" +
+            $"if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 1 }};" +
             $"$setup='{quoted}';" +
             "if (Test-Path -LiteralPath $setup) {" +
             " $process=Start-Process -FilePath $setup -PassThru;" +
@@ -258,8 +278,6 @@ internal sealed class Updater : IDisposable
             WindowStyle = ProcessWindowStyle.Hidden
         };
         start.ArgumentList.Add("-NoProfile");
-        start.ArgumentList.Add("-ExecutionPolicy");
-        start.ArgumentList.Add("Bypass");
         start.ArgumentList.Add("-EncodedCommand");
         start.ArgumentList.Add(Convert.ToBase64String(Encoding.Unicode.GetBytes(script)));
         try
@@ -318,6 +336,13 @@ internal sealed class Updater : IDisposable
     internal static bool NeedsUpdate(string? latestTag, ParsedVersion current, out ParsedVersion version) =>
         TryParseVersion(latestTag, out version) && IsNewer(version, current);
 
+    internal static bool IsReleaseAsset(string? url, string tag, string name) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps && uri.IsDefaultPort &&
+        uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase) && uri.UserInfo.Length == 0 &&
+        uri.Query.Length == 0 && uri.Fragment.Length == 0 &&
+        uri.AbsolutePath.Equals("/ShadowStudios1/HereSprint/releases/download/" + Uri.EscapeDataString(tag) + "/" +
+            Uri.EscapeDataString(name), StringComparison.Ordinal);
+
     internal static string? ChecksumFor(string sums, string fileName)
     {
         foreach (var raw in sums.Split('\n'))
@@ -354,5 +379,6 @@ internal sealed class Updater : IDisposable
     public void Dispose()
     {
         _closing.Cancel();
+        _client.Dispose();
     }
 }

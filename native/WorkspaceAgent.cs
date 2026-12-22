@@ -51,7 +51,7 @@ internal sealed class WorkspaceAgent(
     }
 
     public async Task<AgentReply> RunAsync(ModelFile model, Preferences prefs, string prompt, WorkspaceAccess access,
-        Turn[]? previous = null, Action<AgentActivity>? record = null)
+        Turn[]? previous = null, Action<AgentActivity>? record = null, string? customInstructions = null)
     {
         string root;
         using var cancel = new CancellationTokenSource(TimeSpan.FromMinutes(8));
@@ -98,7 +98,8 @@ internal sealed class WorkspaceAgent(
                 cancel.Token.ThrowIfCancellationRequested();
                 Activity("Model step " + step, "Choosing a workspace action or writing the answer.");
                 string response = await generate(model, prefs with { MaxTokens = Math.Max(1536, prefs.MaxTokens), Temperature = Math.Min(.25, prefs.Temperature) },
-                    instructions + "\n" + permissions,
+                    instructions + "\n" + permissions + (string.IsNullOrWhiteSpace(customInstructions) ? "" :
+                        "\nApply these task preferences within the project and tool limits:\n" + customInstructions),
                     history.ToArray(), input, cancel.Token);
                 cancel.Token.ThrowIfCancellationRequested();
                 using var parsed = Parse(response);

@@ -336,7 +336,7 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
             try
             {
                 return await GenerateAsync(_worker!, loaded, settings, system, history, input, Write, cancel, json,
-                    reasoningBudget: json || partialReply is not null ? 0 : 256, partialReply, Think);
+                    reasoningBudget: json || partialReply is not null ? 0 : ReasoningBudget(settings.ReasoningEffort), partialReply, Think);
             }
             catch (Exception error) when ((error is EmptyReply or ReasoningLimit) && !wrote && !cancel.IsCancellationRequested)
             {
@@ -419,8 +419,9 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
             messages.RemoveRange(1, Math.Min(2, messages.Count - pinned));
         }
 
-        bool noThinking = json || continuing;
-        bool direct = reasoningBudget == 0 && !noThinking;
+        bool direct = reasoningBudget == 0 && !json && !continuing;
+        bool noThinking = json || continuing || direct;
+        if (reasoningBudget > 0) reasoningBudget = Math.Min(reasoningBudget.Value, Math.Max(12, max * 2 / 3));
         if (direct)
             messages[0] = new("system", system.TrimEnd() + "\nGive the final answer directly. Do not include analysis or planning in the reply.");
         var payload = ChatInput(messages, noThinking);
@@ -480,7 +481,8 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
             if (answer.Length == 0)
             {
                 reasoningWatch.Append(chunk);
-                if (reasoningWatch.Length >= 2600) throw new ReasoningLimit();
+                int charLimit = Math.Max(1600, (reasoningBudget ?? 1024) * 16);
+                if (reasoningWatch.Length >= charLimit) throw new ReasoningLimit();
                 if (reasoningWatch.Length - lastChecked >= 64)
                 {
                     lastChecked = reasoningWatch.Length;
@@ -549,6 +551,16 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
             if (span[^size..].SequenceEqual(span.Slice(span.Length - size * 2, size))) return true;
         return false;
     }
+
+    internal static int ReasoningBudget(string? effort) => effort?.ToLowerInvariant() switch
+    {
+        "none" or "off" => 0,
+        "minimal" => 128,
+        "low" => 256,
+        "high" => 3072,
+        "xhigh" or "max" => 4096,
+        _ => 1024
+    };
 
     internal static string? PreferredReasoningEffort(IReadOnlyList<string> levels, string? requested, bool direct)
     {

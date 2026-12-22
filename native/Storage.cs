@@ -89,6 +89,22 @@ internal sealed class Storage
             reasoning.Transaction = transaction;
             reasoning.ExecuteNonQuery();
         }
+        if (schema < 6)
+        {
+            using var memory = Command(db, """
+                CREATE TABLE character_checkpoints (
+                    profile TEXT NOT NULL REFERENCES presets(id) ON DELETE CASCADE,
+                    chat TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                    through INTEGER NOT NULL,
+                    value TEXT NOT NULL,
+                    PRIMARY KEY(chat,through)
+                );
+                CREATE INDEX character_checkpoints_profile ON character_checkpoints(profile,through);
+                PRAGMA user_version=6;
+                """);
+            memory.Transaction = transaction;
+            memory.ExecuteNonQuery();
+        }
         transaction.Commit();
     }
 
@@ -188,7 +204,8 @@ internal sealed class Storage
             row.IsDBNull(3) ? null : JsonSerializer.Deserialize<ReplyStats>(row.GetString(3), Json.Web),
             row.IsDBNull(4) ? null : row.GetString(4)), chat);
 
-    public void Commit(string chat, string model, string user, string reply, ReplyStats? stats = null, string? reasoning = null)
+    public void Commit(string chat, string model, string user, string reply, ReplyStats? stats = null, string? reasoning = null,
+        string? rememberCharacter = null)
     {
         using var db = Open();
         using var transaction = db.BeginTransaction();
@@ -200,7 +217,29 @@ internal sealed class Storage
             stats is null ? null : JsonSerializer.Serialize(stats, Json.Web), reasoning);
         command.Transaction = transaction;
         command.ExecuteNonQuery();
+        if (rememberCharacter is not null) SaveCheckpoint(db, transaction, rememberCharacter, chat);
         transaction.Commit();
+    }
+
+    private static void SaveCheckpoint(SqliteConnection db, SqliteTransaction transaction, string profile, string chat)
+    {
+        using var recent = Command(db, """
+            SELECT id,role,text FROM messages WHERE chat=$p0 AND
+            id > COALESCE((SELECT max(through) FROM character_checkpoints WHERE chat=$p0),0)
+            ORDER BY id DESC LIMIT 6;
+            """, chat);
+        recent.Transaction = transaction;
+        var turns = new List<Turn>();
+        using (var rows = recent.ExecuteReader())
+            while (rows.Read()) turns.Add(new Turn(rows.GetInt64(0), rows.GetString(1), rows.GetString(2)));
+        if (turns.Count(turn => turn.Role == "user") < 3) return;
+        var checkpoint = CharacterContext.Checkpoint(chat, turns[0].Id, turns.AsEnumerable().Reverse());
+        using var write = Command(db, """
+            INSERT INTO character_checkpoints(profile,chat,through,value)
+                SELECT $p0,$p1,$p2,$p3 WHERE EXISTS(SELECT 1 FROM chats c JOIN presets p ON p.id=c.profile WHERE c.id=$p1 AND p.id=$p0);
+            """, profile, chat, checkpoint.Through, JsonSerializer.Serialize(checkpoint, Json.Web));
+        write.Transaction = transaction;
+        write.ExecuteNonQuery();
     }
 
     public void ContinueReply(string chat, Turn previous, string extra, ReplyStats stats, string? extraReasoning = null,
@@ -223,22 +262,22 @@ internal sealed class Storage
         transaction.Commit();
     }
 
-    public Chat CommitAgent(Chat? existing, string workspace, string model, AgentTurn turn)
+    public Chat CommitAgent(Chat? existing, string workspace, string model, AgentTurn turn, string? profile = null)
     {
         var chat = existing ?? new Chat(Guid.NewGuid().ToString("N"),
             string.Join(' ', turn.Prompt.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Take(9)),
-            model, null, 0, workspace);
+            model, profile, 0, workspace);
         chat = chat with { Model = model, Updated = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
         using var db = Open();
         using var transaction = db.BeginTransaction();
         using var command = Command(db, """
-            INSERT INTO chats(id,title,model,updated,workspace) VALUES($p0,$p1,$p2,$p3,$p4)
+            INSERT INTO chats(id,title,model,updated,workspace,profile) VALUES($p0,$p1,$p2,$p3,$p4,$p8)
             ON CONFLICT(id) DO UPDATE SET model=excluded.model,updated=excluded.updated;
             INSERT INTO messages(chat,role,text,agent) VALUES($p0,'user',$p5,NULL),($p0,'assistant',$p6,$p7);
             """, chat.Id, chat.Title, model, chat.Updated, workspace, turn.Prompt,
             string.Join("\n\n", new[] { turn.Answer, turn.Error, turn.Stopped ? "Task stopped." : "",
                 turn.SavedFiles.Length > 0 ? "Saved files: " + string.Join(", ", turn.SavedFiles) : "" }.Where(text => text.Length > 0)),
-            JsonSerializer.Serialize(turn, Json.Web));
+            JsonSerializer.Serialize(turn, Json.Web), chat.Profile);
         command.Transaction = transaction;
         command.ExecuteNonQuery();
         transaction.Commit();
@@ -292,6 +331,11 @@ internal sealed class Storage
     public CharacterNote[] CharacterNotes(string profile) => Read(
         "SELECT id,text FROM character_notes WHERE profile=$p0 ORDER BY id DESC",
         row => new CharacterNote(row.GetInt64(0), row.GetString(1)), profile);
+
+    public CharacterCheckpoint[] CharacterCheckpoints(string profile, string? exclude = null) => Read("""
+        SELECT value FROM character_checkpoints WHERE profile=$p0 AND ($p1 IS NULL OR chat<>$p1)
+        ORDER BY through DESC LIMIT 12
+        """, row => JsonSerializer.Deserialize<CharacterCheckpoint>(row.GetString(0), Json.Web)!, profile, exclude);
 
     public void RememberCharacter(string profile, string text) =>
         Write("INSERT INTO character_notes(profile,text) SELECT $p0,$p1 WHERE NOT EXISTS(SELECT 1 FROM character_notes WHERE profile=$p0 AND text=$p1)",

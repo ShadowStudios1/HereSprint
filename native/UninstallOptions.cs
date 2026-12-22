@@ -143,6 +143,7 @@ internal sealed class UninstallOptions : Form
         foreach (var path in selected) File.Delete(path);
         if (data)
         {
+            RemoveTree(Path.Combine(root, "avatars"));
             SqliteConnection.ClearAllPools();
             foreach (var name in new[] { "heresprint.db-wal", "heresprint.db-shm", "heresprint.db-journal", "heresprint.db" })
                 RemoveFile(Path.Combine(root, name));

@@ -57,7 +57,7 @@ internal static class WorkflowTest
                 Updater.NeedsUpdate("v1.0.2b", tagged, out _) ||
                 !Updater.NeedsUpdate("v1.0.5", tagged, out _) ||
                 Updater.NeedsUpdate("v1.0.2", tagged, out _) ||
-                Updater.CurrentVersion().ToDisplayString() != "1.0.2b" ||
+                Updater.CurrentVersion().ToDisplayString() != "1.0.3" ||
                 Updater.ChecksumFor("abc  HereSprint-1.0.2b-windows-x64-setup.exe\n",
                     "HereSprint-1.0.2b-windows-x64-setup.exe") is not null)
                 throw new InvalidOperationException("The updater version or checksum parsing failed.");
@@ -67,6 +67,11 @@ internal static class WorkflowTest
                 throw new InvalidOperationException("The updater checksum lookup failed.");
             if (new Preferences().ReasoningEffort != "medium")
                 throw new InvalidOperationException("The default reasoning effort is missing.");
+            if (!(Inference.ReasoningBudget("high") > Inference.ReasoningBudget("medium") &&
+                Inference.ReasoningBudget("medium") > Inference.ReasoningBudget("low")) || Inference.ReasoningBudget("none") != 0)
+                throw new InvalidOperationException("Reasoning effort still uses a fixed generation budget.");
+            await CheckProfileFeaturesAsync(dir);
+            await CheckUpdaterAsync(dir, tagged);
             var (integer, memory) = HardwareProbe.BenchmarkSystem();
             if (!double.IsFinite(integer) || !double.IsFinite(memory) || integer <= 0 || memory <= 0)
                 throw new InvalidOperationException("The automatic hardware benchmark produced an invalid sample.");
@@ -93,6 +98,7 @@ internal static class WorkflowTest
             var reportData = new { concurrentRequests = handler.Peak, resumedOffset = 123, assembledBytes = input.Length,
                 fallback, restrictedPaths = true, approvedWrite = true, declinedWrite = true, automaticEdits = true,
                 readOnly = true, readAndList = true, agentHistory = true, continuation = true, reasoning = true,
+                automaticMemory = true, encryptedAvatar = true, verifiedUpdate = true,
                 reasoningWatchdog = true, profiles = true, uninstallChoices = true,
                 malformedToolRetry = true, compatibilityFilter = true, hardwareBenchmark = true, integer, memory,
                 realModel = localModel is not null };
@@ -107,6 +113,76 @@ internal static class WorkflowTest
         {
             await File.WriteAllTextAsync(report, error.ToString());
             Environment.ExitCode = 1;
+        }
+    }
+
+    private static async Task CheckProfileFeaturesAsync(string fixture)
+    {
+        var store = new Storage(Path.Combine(fixture, "profiles"));
+        var character = new Preset("first", "Quinn", "Outdoor guide.", "character");
+        var separate = new Preset("second", "Morgan", "Language teacher.", "character");
+        store.SavePreset(character);
+        store.SavePreset(separate);
+        var chat = store.Create(character.Id);
+        store.Commit(chat.Id, "local", "My favorite trail is Juniper Ridge.", "I will remember that trail.", rememberCharacter: character.Id);
+        store.Commit(chat.Id, "local", "I live in Pine Valley.", "That is near the park.", rememberCharacter: character.Id);
+        if (store.CharacterCheckpoints(character.Id).Length != 0) throw new InvalidOperationException("Checkpoint saved too early.");
+        store.Commit(chat.Id, "local", "I prefer short hikes.", "We can plan a short hike.", rememberCharacter: character.Id);
+        var reopened = new Storage(store.Root);
+        var checkpoint = reopened.CharacterCheckpoints(character.Id).Single();
+        var later = reopened.Create(character.Id);
+        if (checkpoint.Excerpts.Length != 6 || checkpoint.Facts.Length != 3 ||
+            !CharacterContext.Build(reopened, character, later, "Any ideas for tomorrow?", true).Contains("Juniper Ridge") ||
+            reopened.CharacterCheckpoints(separate.Id).Length != 0)
+            throw new InvalidOperationException("Character facts or history did not persist with the correct scope.");
+        var file = Path.Combine(fixture, "avatar-source.png");
+        using (var bitmap = new Bitmap(32, 32)) bitmap.Save(file, System.Drawing.Imaging.ImageFormat.Png);
+        var avatars = new AvatarStore(store.Root);
+        var staged = avatars.Stage(file);
+        string upload = JsonSerializer.SerializeToElement(staged, Json.Web).GetProperty("key").GetString()!;
+        var saved = await avatars.ApplyAsync(character, null, "upload", upload, default);
+        reopened.SavePreset(saved);
+        File.Delete(file);
+        var image = await new AvatarStore(store.Root).ReadAsync(reopened.Preset(character.Id)!, default);
+        var encrypted = File.ReadAllBytes(Path.Combine(store.Root, "avatars", saved.AvatarKey + ".image"));
+        if (image is null || !image.StartsWith("data:image/png;base64,") || encrypted.AsSpan().StartsWith(new byte[] { 137, 80, 78, 71 }) ||
+            AvatarStore.IsPublic(IPAddress.Parse("127.0.0.1")) || AvatarStore.IsPublic(IPAddress.Parse("192.168.0.1")))
+            throw new InvalidOperationException("Encrypted avatar fallback or link validation failed.");
+    }
+
+    private static async Task CheckUpdaterAsync(string dir, Updater.ParsedVersion previous)
+    {
+        using var good = new Updater(Path.Combine(dir, "update-good"), (_, _) => { }, _ => { }, new UpdateFixture(false), previous);
+        await good.CheckNowAsync();
+        using var altered = new Updater(Path.Combine(dir, "update-bad"), (_, _) => { }, _ => { }, new UpdateFixture(true), previous);
+        await altered.CheckNowAsync();
+        if (good.State is not { Status: "ready", Version: "1.0.3" } ||
+            altered.State is not { Status: "error" } ||
+            Updater.IsReleaseAsset("https://example.com/HereSprint-1.0.3-windows-x64-setup.exe", "v1.0.3",
+                "HereSprint-1.0.3-windows-x64-setup.exe"))
+            throw new InvalidOperationException("Update selection did not verify a newer trusted installer and reject tampering.");
+    }
+
+    private sealed class UpdateFixture(bool altered) : HttpMessageHandler
+    {
+        private const string Setup = "HereSprint-1.0.3-windows-x64-setup.exe";
+        private const string Prefix = "https://github.com/ShadowStudios1/HereSprint/releases/download/v1.0.3/";
+        private static readonly byte[] Payload = [77, 90, 1, 2];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            string path = request.RequestUri!.AbsolutePath;
+            HttpContent data = path.EndsWith("latest") ? new StringContent(JsonSerializer.Serialize(new
+            {
+                tag_name = "v1.0.3", assets = new[]
+                {
+                    new { name = Setup, browser_download_url = Prefix + Setup, size = Payload.Length },
+                    new { name = "SHA256SUMS.txt", browser_download_url = Prefix + "SHA256SUMS.txt", size = 100 }
+                }
+            })) : path.EndsWith("SHA256SUMS.txt")
+                ? new StringContent(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Payload)) + "  " + Setup)
+                : new ByteArrayContent(altered ? new byte[] { 77, 90, 9, 9 } : Payload);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = data });
         }
     }
 

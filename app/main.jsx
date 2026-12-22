@@ -39,6 +39,7 @@ function App() {
   const [agentSelection, setAgentSelection] = useState(null);
   const [agentChatId, setAgentChatId] = useState('');
   const [agentWorking, setAgentWorking] = useState(false);
+  const [chatFilter, setChatFilter] = useState('all');
   const [catalog, setCatalog] = useState([]);
   const [checking, setChecking] = useState(false);
   const [chosen, setChosen] = useState([]);
@@ -199,10 +200,20 @@ function App() {
 
   const installed = state.models.filter(model => model.installed);
   const model = installed.find(item => item.id === modelId) || installed[0];
-  const effortLevels = state.reasoning?.[model?.id] || (/gpt[\s._-]?oss/i.test(model?.name || '') ? ['low', 'medium', 'high'] : []);
+  const advertisedEffort = state.reasoning?.[model?.id] || [];
+  const effortLevels = model ? [...new Set(['none', ...(advertisedEffort.length ? advertisedEffort : ['low', 'medium', 'high'])])] : [];
   const active = state.active;
   const rootChat = state.chats.find(chat => chat.id === chatId);
   const character = state.presets.find(profile => profile.id === rootChat?.profile && profile.kind === 'character');
+  const profiles = new Map(state.presets.map(profile => [profile.id, profile]));
+  const chatType = chat => chat.workspace ? 'agent' : chat.profile && profiles.get(chat.profile)?.kind !== 'assistant' ? 'character' : 'chat';
+  const filteredChats = state.chats.filter(chat => chatFilter === 'all' || chatType(chat) === chatFilter);
+  const characterGroups = filteredChats.reduce((groups, chat) => {
+    if (chatFilter !== 'character') return groups;
+    if (!groups.has(chat.profile)) groups.set(chat.profile, []);
+    groups.get(chat.profile).push(chat);
+    return groups;
+  }, new Map());
   const usableJobs = state.jobs.filter(job => ['queued', 'downloading', 'verifying', 'paused', 'error'].includes(job.status));
   const navigate = (target) => { setPage(target); setSetup(false); };
 
@@ -360,6 +371,23 @@ function App() {
     act(async () => setPrefs(await call('settings.effort', { value })));
   }
 
+  function renderRecent(chat) {
+    const type = chatType(chat);
+    return <div className="recent-row" key={chat.id}>
+      <button className={(page === 'chat' && chat.id === chatId) || (page === 'agent' && chat.id === agentChatId) ? 'chosen-chat' : ''}
+        disabled={type === 'agent' && agentWorking && chat.id !== agentChatId} title={chat.title} onClick={() => selectChat(chat)}>
+        {type === 'agent' ? <TerminalWindow size={15} /> : <ChatCircleDots size={15} />}<span>{chat.title}</span>
+        {type === 'agent' && <small className="agent-chat-tag">Agent</small>}
+        {type === 'character' && chatFilter === 'all' && <small className="character-chat-tag">Character</small>}
+      </button>
+      <div className="recent-actions">
+        <Tool icon={PencilSimple} label={'Rename ' + chat.title} onClick={() => rename(chat)} />
+        <Tool icon={Trash} label={'Delete ' + chat.title} disabled={pending?.id === chat.id || (agentWorking && agentChatId === chat.id)}
+          onClick={() => removeChat(chat)} />
+      </div>
+    </div>;
+  }
+
   return <MotionConfig reducedMotion={prefs?.reducedMotion ? 'always' : 'user'}>
     {!booted ? <div className="boot"><Mark /><h1>HereSprint</h1><Spin /></div> :
       setup ? <Onboarding hardware={hardware} catalog={catalog} busy={checking} selected={chosen}
@@ -373,20 +401,17 @@ function App() {
             aria-current={page === key ? 'page' : undefined} onClick={() => navigate(key)}><Icon size={20} />
             <span>{label}</span>{key === 'downloads' && usableJobs.length > 0 && <span className="nav-count">{usableJobs.length}</span>}</button>)}</nav>
           <div className="recent"><h2>Recent chats</h2>
-            {state.chats.length === 0 && <p>Your conversations appear here.</p>}
-            {state.chats.map(chat => <div className="recent-row" key={chat.id}>
-              <button className={(page === 'chat' && chat.id === chatId) || (page === 'agent' && chat.id === agentChatId) ? 'chosen-chat' : ''}
-                disabled={!!chat.workspace && agentWorking && chat.id !== agentChatId}
-                title={chat.title} onClick={() => selectChat(chat)}>
-                {chat.workspace ? <TerminalWindow size={15} /> : <ChatCircleDots size={15} />}<span>{chat.title}</span>
-                {chat.workspace && <small className="agent-chat-tag">Agent</small>}
-              </button>
-              <div className="recent-actions">
-                <Tool icon={PencilSimple} label={'Rename ' + chat.title} onClick={() => rename(chat)} />
-                <Tool icon={Trash} label={'Delete ' + chat.title} disabled={pending?.id === chat.id || (agentWorking && agentChatId === chat.id)}
-                  onClick={() => removeChat(chat)} />
-              </div>
-            </div>)}
+            <div className="chat-filters" role="group" aria-label="Filter recent chats">
+              {[['all', 'All'], ['chat', 'Chat'], ['agent', 'Agent'], ['character', 'Characters']].map(([type, label]) =>
+                <button key={type} type="button" aria-pressed={chatFilter === type}
+                  onClick={() => setChatFilter(type)}>{label}</button>)}
+            </div>
+            {filteredChats.length === 0 && <p>No conversations in this view.</p>}
+            {(chatFilter === 'character' ? [...characterGroups].map(([id, chats]) =>
+              <details className="character-chat-group" key={id} open={chats.some(chat => chat.id === chatId) || undefined}>
+                <summary>{profiles.get(id)?.name || 'Removed character'} <small>{chats.length}</small></summary>
+                {chats.map(renderRecent)}
+              </details>) : filteredChats.map(renderRecent))}
           </div>
           <div className="offline"><span className="status-dot ready" /> Runs on this PC</div>
         </aside>
@@ -501,9 +526,16 @@ function App() {
           {page === 'memory' && <Memory notes={state.memories} enabled={prefs.useMemory}
             act={act} update={notes => setState(s => ({ ...s, memories: notes }))} confirm={confirm} />}
           {page === 'characters' && <Characters characters={state.presets.filter(profile => profile.kind === 'character')}
+            agents={state.presets.filter(profile => profile.kind === 'assistant')}
             focused={characterFocus} focus={setCharacterFocus} act={act} open={preset => newChat(preset)}
+            openAgent={profile => {
+              if (agentWorking) return;
+              setAgentSelection({ chat: null, profile });
+              navigate('agent');
+            }}
             update={presets => setState(s => ({ ...s, presets }))} confirm={confirm} />}
           <Agent visible={page === 'agent'} models={installed} activeModel={model} toolbar={agentToolbar}
+            profiles={state.presets.filter(profile => profile.kind === 'assistant')}
             selection={agentSelection} onChatId={setAgentChatId} onWorking={setAgentWorking} />
           {page === 'settings' && <Settings key={JSON.stringify(prefs)} prefs={prefs} hardware={hardware}
             save={next => act(() => applyPrefs(next))} act={act}

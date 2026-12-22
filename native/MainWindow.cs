@@ -17,6 +17,7 @@ internal sealed class MainWindow : Form
     private readonly Downloads _downloads;
     private readonly CudaPack _cuda;
     private readonly Updater _updater;
+    private readonly AvatarStore _avatars;
     private volatile Hardware? _snapshot;
     private volatile object? _systemSample;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<(string Id, string Revision), ModelFile[]> _searchFiles = new();
@@ -40,6 +41,7 @@ internal sealed class MainWindow : Form
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         _root = dataDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "HereSprint", "Data");
         _store = new Storage(_root);
+        _avatars = new AvatarStore(_root);
         Inference.CudaDirectory = Path.Combine(_root, "accelerators", "cuda-b13580");
         _cuda = new CudaPack(_root, Event);
         _hardware = new HardwareProbe(_store.Models);
@@ -161,7 +163,7 @@ internal sealed class MainWindow : Form
             id = TextValue(root, "id");
             var command = TextValue(root, "command");
             var data = root.GetProperty("data").Clone();
-            object? result = command is "import" or "export" or "backup" or "open" or "folder" or "agent.folder"
+            object? result = command is "import" or "export" or "backup" or "open" or "folder" or "agent.folder" or "avatar.pick"
                 ? await LocalAction(command, data)
                 : await Task.Run(() => Run(command, data), _closing.Token);
             Post(new { id, result });
@@ -201,6 +203,13 @@ internal sealed class MainWindow : Form
     {
         switch (command)
         {
+            case "avatar.pick":
+                using (var photo = new OpenFileDialog { Title = "Choose a profile picture",
+                    Filter = "Images (*.png;*.jpg;*.jpeg;*.gif;*.bmp)|*.png;*.jpg;*.jpeg;*.gif;*.bmp", CheckFileExists = true })
+                {
+                    if (photo.ShowDialog(this) != DialogResult.OK) return null;
+                    return await Task.Run(() => _avatars.Stage(photo.FileName), _closing.Token);
+                }
             case "agent.folder":
                 using (var picker = new FolderBrowserDialog { Description = "Choose a project folder for Agent", UseDescriptionForTitle = true })
                 {
@@ -432,6 +441,11 @@ internal sealed class MainWindow : Form
                 return _store.Memories();
             case "character.memory":
                 return _store.CharacterNotes(Character(data).Id);
+            case "character.checkpoints":
+                return _store.CharacterCheckpoints(Character(data).Id);
+            case "avatar.read":
+                var photoProfile = _store.Preset(TextValue(data, "id"));
+                return photoProfile is null ? null : await _avatars.ReadAsync(photoProfile, _closing.Token);
             case "character.remember":
                 var noteCharacter = Character(data);
                 _store.RememberCharacter(noteCharacter.Id, Limited(TextValue(data, "text"), 1600));
@@ -448,10 +462,21 @@ internal sealed class MainWindow : Form
                     Name = Limited(preset.Name ?? "", 70), Prompt = Limited(preset.Prompt ?? "", 5000),
                     Kind = existing?.Kind ?? (preset.Kind == "character" ? "character" : "assistant"),
                     Description = Optional(preset.Description ?? "", 180), Greeting = Optional(preset.Greeting ?? "", 1600) };
-                _store.SavePreset(stored);
+                stored = await _avatars.ApplyAsync(stored, existing, TextValue(data, "avatarAction", ""),
+                    TextValue(data, "upload", ""), _closing.Token);
+                try { _store.SavePreset(stored); }
+                catch
+                {
+                    if (stored.AvatarKey != existing?.AvatarKey) _avatars.Remove(stored.AvatarKey);
+                    throw;
+                }
+                if (stored.AvatarKey != existing?.AvatarKey) _avatars.Remove(existing?.AvatarKey);
                 return _store.Presets();
             case "preset.delete":
-                _store.ForgetPreset(TextValue(data, "id"));
+                string profileId = TextValue(data, "id");
+                var removedProfile = _store.Preset(profileId);
+                _store.ForgetPreset(profileId);
+                _avatars.Remove(removedProfile?.AvatarKey);
                 return _store.Presets();
             case "benchmark":
                 if (_agent.Busy) throw new UserError("Wait for the workspace agent or stop it first.");
@@ -474,6 +499,8 @@ internal sealed class MainWindow : Form
                 throw new UserError("Choose this conversation's project folder before continuing.");
             var model = Installed(data, "model");
             var prompt = Limited(TextValue(data, "prompt"), 4000);
+            string agentId = chat is null ? TextValue(data, "profile", "") : chat.Profile ?? "";
+            var custom = agentId.Length > 0 && _store.Preset(agentId) is { Kind: "assistant" } configured ? configured : null;
             var access = TextValue(data, "access", "read") switch
             {
                 "review" => WorkspaceAccess.ReviewEdits,
@@ -488,7 +515,7 @@ internal sealed class MainWindow : Form
             try
             {
                 var history = chat is null ? [] : _store.History(chat.Id);
-                answer = (await _agent.RunAsync(model, prefs, prompt, access, history, items.Add)).Answer;
+                answer = (await _agent.RunAsync(model, prefs, prompt, access, history, items.Add, custom?.Prompt)).Answer;
             }
             catch (OperationCanceledException) { stopped = true; }
             catch (UserError error) { issue = error.Message; }
@@ -500,7 +527,7 @@ internal sealed class MainWindow : Form
             var saved = items.Select(item => item.SavedPath).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             var turn = new AgentTurn(prompt, answer, [.. items], saved, access != WorkspaceAccess.ReadOnly,
                 (int)watch.Elapsed.TotalSeconds, stopped, issue);
-            Chat updated = _store.CommitAgent(chat, folder, model.Id, turn);
+            Chat updated = _store.CommitAgent(chat, folder, model.Id, turn, custom?.Id);
             Event("agent.chat", updated);
             return new { chat = updated, turn };
         }
@@ -619,7 +646,8 @@ internal sealed class MainWindow : Form
                     FirstTokenSeconds = prior.FirstTokenSeconds
                 }, result.Reasoning, new MarkdownContinuation(previous.Text).Prefix);
             }
-            else _store.Commit(id, model.Id, prompt, result.Text, stats, result.Reasoning);
+            else _store.Commit(id, model.Id, prompt, result.Text, stats, result.Reasoning,
+                prefs.UseMemory && profile is { Kind: "character", RecallChats: true } ? profile.Id : null);
             return result;
         }
         finally { Interlocked.Exchange(ref _changingChat, null); }
