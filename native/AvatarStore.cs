@@ -4,6 +4,7 @@ using System.Drawing.Imaging;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
+using SkiaSharp;
 
 namespace HereSprint;
 
@@ -74,7 +75,11 @@ internal sealed class AvatarStore(string dataRoot)
         {
             string path = FilePath(key);
             if (!File.Exists(path) || new FileInfo(path).Length > MaxInput) return null;
-            var png = ProtectedData.Unprotect(await File.ReadAllBytesAsync(path, cancel), null, DataProtectionScope.CurrentUser);
+            var bytes = await File.ReadAllBytesAsync(path, cancel);
+            if (AppLock.IsSealed(bytes))
+                bytes = (AppLock.ForRoot(dataRoot) ?? throw new UserError("Unlock HereSprint to read this picture."))
+                    .Unprotect(bytes, "avatar/" + Path.GetFileName(path));
+            var png = ProtectedData.Unprotect(bytes, null, DataProtectionScope.CurrentUser);
             return Preview(png);
         }
         catch (Exception error) when (error is CryptographicException or IOException or UnauthorizedAccessException) { return null; }
@@ -98,7 +103,10 @@ internal sealed class AvatarStore(string dataRoot)
         string staged = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            File.WriteAllBytes(staged, ProtectedData.Protect(png, null, DataProtectionScope.CurrentUser));
+            byte[] protectedImage = ProtectedData.Protect(png, null, DataProtectionScope.CurrentUser);
+            if (AppLock.ForRoot(dataRoot) is { Enabled: true } privacy)
+                protectedImage = privacy.Protect(protectedImage, "avatar/" + Path.GetFileName(path));
+            File.WriteAllBytes(staged, protectedImage);
             File.Move(staged, path, overwrite: true);
         }
         finally { File.Delete(staged); }
@@ -174,12 +182,27 @@ internal sealed class AvatarStore(string dataRoot)
 
     private static byte[] Normalize(Stream source)
     {
+        Span<byte> header = stackalloc byte[12];
+        int read = source.ReadAtLeast(header, header.Length, false);
+        source.Position = 0;
+        if (read == 12 && header[..4].SequenceEqual("RIFF"u8) && header[8..].SequenceEqual("WEBP"u8))
+        {
+            using var codec = SKCodec.Create(source);
+            if (codec is null || codec.Info.Width is <= 0 or > 4096 || codec.Info.Height is <= 0 or > 4096)
+                throw new UserError("Choose a valid WebP image up to 4,096 pixels on each side.");
+            using var bitmap = SKBitmap.Decode(codec);
+            if (bitmap is null) throw new UserError("That WebP image could not be decoded.");
+            using var webp = SKImage.FromBitmap(bitmap);
+            using var png = webp.Encode(SKEncodedImageFormat.Png, 100);
+            using var decoded = png.AsStream();
+            return Normalize(decoded);
+        }
         try
         {
             using var image = Image.FromStream(source, useEmbeddedColorManagement: false, validateImageData: true);
             if (image.RawFormat.Guid != ImageFormat.Png.Guid && image.RawFormat.Guid != ImageFormat.Jpeg.Guid &&
                 image.RawFormat.Guid != ImageFormat.Gif.Guid && image.RawFormat.Guid != ImageFormat.Bmp.Guid)
-                throw new UserError("Use a PNG, JPEG, GIF, or BMP profile picture.");
+                throw new UserError("Use a WebP, PNG, JPEG, GIF, or BMP profile picture.");
             if (image.Width > 4096 || image.Height > 4096) throw new UserError("Choose an image up to 4,096 pixels on each side.");
             int side = Math.Min(image.Width, image.Height);
             using var avatar = new Bitmap(256, 256);

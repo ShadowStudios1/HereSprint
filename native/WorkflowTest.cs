@@ -57,7 +57,7 @@ internal static class WorkflowTest
                 Updater.NeedsUpdate("v1.0.2b", tagged, out _) ||
                 !Updater.NeedsUpdate("v1.0.5", tagged, out _) ||
                 Updater.NeedsUpdate("v1.0.2", tagged, out _) ||
-                Updater.CurrentVersion().ToDisplayString() != "1.0.3" ||
+                Updater.CurrentVersion().ToDisplayString() != "1.1.0" ||
                 Updater.ChecksumFor("abc  HereSprint-1.0.2b-windows-x64-setup.exe\n",
                     "HereSprint-1.0.2b-windows-x64-setup.exe") is not null)
                 throw new InvalidOperationException("The updater version or checksum parsing failed.");
@@ -70,8 +70,11 @@ internal static class WorkflowTest
             if (!(Inference.ReasoningBudget("high") > Inference.ReasoningBudget("medium") &&
                 Inference.ReasoningBudget("medium") > Inference.ReasoningBudget("low")) || Inference.ReasoningBudget("none") != 0)
                 throw new InvalidOperationException("Reasoning effort still uses a fixed generation budget.");
+            if (Inference.ReasoningBudget("medium", "Compare two designs and explain the trade-offs.") <= Inference.ReasoningBudget("medium", "Hello"))
+                throw new InvalidOperationException("The reasoning budget did not adapt to a more involved prompt.");
             await CheckProfileFeaturesAsync(dir);
-            await CheckUpdaterAsync(dir, tagged);
+            CheckAppLock(dir);
+            await CheckUpdaterAsync(dir, new Updater.ParsedVersion(new Version(1, 0, 3, 0), ""));
             var (integer, memory) = HardwareProbe.BenchmarkSystem();
             if (!double.IsFinite(integer) || !double.IsFinite(memory) || integer <= 0 || memory <= 0)
                 throw new InvalidOperationException("The automatic hardware benchmark produced an invalid sample.");
@@ -98,7 +101,7 @@ internal static class WorkflowTest
             var reportData = new { concurrentRequests = handler.Peak, resumedOffset = 123, assembledBytes = input.Length,
                 fallback, restrictedPaths = true, approvedWrite = true, declinedWrite = true, automaticEdits = true,
                 readOnly = true, readAndList = true, agentHistory = true, continuation = true, reasoning = true,
-                automaticMemory = true, encryptedAvatar = true, verifiedUpdate = true,
+                automaticMemory = true, encryptedAvatar = true, webp = true, appLock = true, verifiedUpdate = true,
                 reasoningWatchdog = true, profiles = true, uninstallChoices = true,
                 malformedToolRetry = true, compatibilityFilter = true, hardwareBenchmark = true, integer, memory,
                 realModel = localModel is not null };
@@ -119,10 +122,12 @@ internal static class WorkflowTest
     private static async Task CheckProfileFeaturesAsync(string fixture)
     {
         var store = new Storage(Path.Combine(fixture, "profiles"));
-        var character = new Preset("first", "Quinn", "Outdoor guide.", "character");
+        var character = new Preset("first", "Quinn", "Outdoor guide.", "character", Gender: "Nonbinary", Age: 29,
+            Pronouns: "they/them", SpeakingStyle: "Use short sentences.");
         var separate = new Preset("second", "Morgan", "Language teacher.", "character");
         store.SavePreset(character);
         store.SavePreset(separate);
+        store.Put("character.rules", "All characters pause before offering advice.");
         var chat = store.Create(character.Id);
         store.Commit(chat.Id, "local", "My favorite trail is Juniper Ridge.", "I will remember that trail.", rememberCharacter: character.Id);
         store.Commit(chat.Id, "local", "I live in Pine Valley.", "That is near the park.", rememberCharacter: character.Id);
@@ -131,12 +136,18 @@ internal static class WorkflowTest
         var reopened = new Storage(store.Root);
         var checkpoint = reopened.CharacterCheckpoints(character.Id).Single();
         var later = reopened.Create(character.Id);
+        string instructions = CharacterContext.Build(reopened, character, later, "Any ideas for tomorrow?", true);
         if (checkpoint.Excerpts.Length != 6 || checkpoint.Facts.Length != 3 ||
-            !CharacterContext.Build(reopened, character, later, "Any ideas for tomorrow?", true).Contains("Juniper Ridge") ||
+            !instructions.Contains("Juniper Ridge") || !instructions.Contains("Age: 29") ||
+            !instructions.Contains("Pronouns: they/them") || !instructions.Contains("All characters pause") ||
+            !CharacterContext.Build(reopened, separate, reopened.Create(separate.Id), "Hello", false).Contains("All characters pause") ||
             reopened.CharacterCheckpoints(separate.Id).Length != 0)
             throw new InvalidOperationException("Character facts or history did not persist with the correct scope.");
-        var file = Path.Combine(fixture, "avatar-source.png");
-        using (var bitmap = new Bitmap(32, 32)) bitmap.Save(file, System.Drawing.Imaging.ImageFormat.Png);
+        var file = Path.Combine(fixture, "avatar-source.webp");
+        using (var bitmap = new SkiaSharp.SKBitmap(32, 32))
+        using (var imageFixture = SkiaSharp.SKImage.FromBitmap(bitmap))
+        using (var webp = imageFixture.Encode(SkiaSharp.SKEncodedImageFormat.Webp, 80))
+        using (var stream = File.Create(file)) webp.SaveTo(stream);
         var avatars = new AvatarStore(store.Root);
         var staged = avatars.Stage(file);
         string upload = JsonSerializer.SerializeToElement(staged, Json.Web).GetProperty("key").GetString()!;
@@ -150,23 +161,62 @@ internal static class WorkflowTest
             throw new InvalidOperationException("Encrypted avatar fallback or link validation failed.");
     }
 
+    private static void CheckAppLock(string fixture)
+    {
+        string root = Path.Combine(fixture, "private-profile");
+        var db = new Storage(root);
+        const string marker = "a personal phrase to protect";
+        var chat = db.Create();
+        db.Commit(chat.Id, "model", marker, "A private reply");
+        string file = Path.Combine(root, "heresprint.db");
+        Directory.CreateDirectory(Path.Combine(root, "avatars"));
+        string photo = Path.Combine(root, "avatars", Guid.NewGuid().ToString("N") + ".image");
+        byte[] oldPhoto = System.Security.Cryptography.ProtectedData.Protect([1, 2, 3], null,
+            System.Security.Cryptography.DataProtectionScope.CurrentUser);
+        File.WriteAllBytes(photo, oldPhoto);
+        File.WriteAllText(Path.Combine(root, "diagnostics.log"), marker);
+        const string pass = "a private test password";
+        using var lockState = new AppLock(root);
+        AppLock.Current = lockState;
+        try
+        {
+            lockState.Enroll(pass, false);
+            lockState.EnsureProtected();
+            lockState.ClearKey();
+            if (File.ReadAllBytes(file).AsSpan().StartsWith("SQLite format 3"u8) ||
+                File.ReadAllBytes(photo).SequenceEqual(oldPhoto) || File.ReadAllText(Path.Combine(root, "diagnostics.log")).Contains(marker) ||
+                lockState.OpenPassword("incorrect password") || !lockState.OpenPassword(pass))
+                throw new InvalidOperationException("App lock did not enforce password or protected storage.");
+            var reopened = new Storage(root);
+            if (reopened.History(chat.Id).First().Text != marker ||
+                !lockState.Unprotect(File.ReadAllBytes(photo), "avatar/" + Path.GetFileName(photo)).SequenceEqual(oldPhoto))
+                throw new InvalidOperationException("Existing chats or photos did not survive lock migration.");
+            reopened.Commit(chat.Id, "model", "Follow up", "Encrypted follow up");
+            string backup = Path.Combine(fixture, "protected-backup.db");
+            reopened.Backup(backup);
+            if (File.ReadAllBytes(backup).AsSpan().StartsWith("SQLite format 3"u8))
+                throw new InvalidOperationException("A protected backup was written unencrypted.");
+        }
+        finally { AppLock.Current = null; }
+    }
+
     private static async Task CheckUpdaterAsync(string dir, Updater.ParsedVersion previous)
     {
         using var good = new Updater(Path.Combine(dir, "update-good"), (_, _) => { }, _ => { }, new UpdateFixture(false), previous);
         await good.CheckNowAsync();
         using var altered = new Updater(Path.Combine(dir, "update-bad"), (_, _) => { }, _ => { }, new UpdateFixture(true), previous);
         await altered.CheckNowAsync();
-        if (good.State is not { Status: "ready", Version: "1.0.3" } ||
+        if (good.State is not { Status: "ready", Version: "1.1.0" } ||
             altered.State is not { Status: "error" } ||
-            Updater.IsReleaseAsset("https://example.com/HereSprint-1.0.3-windows-x64-setup.exe", "v1.0.3",
-                "HereSprint-1.0.3-windows-x64-setup.exe"))
+            Updater.IsReleaseAsset("https://example.com/HereSprint-1.1.0-windows-x64-setup.exe", "v1.1.0",
+                "HereSprint-1.1.0-windows-x64-setup.exe"))
             throw new InvalidOperationException("Update selection did not verify a newer trusted installer and reject tampering.");
     }
 
     private sealed class UpdateFixture(bool altered) : HttpMessageHandler
     {
-        private const string Setup = "HereSprint-1.0.3-windows-x64-setup.exe";
-        private const string Prefix = "https://github.com/ShadowStudios1/HereSprint/releases/download/v1.0.3/";
+        private const string Setup = "HereSprint-1.1.0-windows-x64-setup.exe";
+        private const string Prefix = "https://github.com/ShadowStudios1/HereSprint/releases/download/v1.1.0/";
         private static readonly byte[] Payload = [77, 90, 1, 2];
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
@@ -174,7 +224,7 @@ internal static class WorkflowTest
             string path = request.RequestUri!.AbsolutePath;
             HttpContent data = path.EndsWith("latest") ? new StringContent(JsonSerializer.Serialize(new
             {
-                tag_name = "v1.0.3", assets = new[]
+                tag_name = "v1.1.0", assets = new[]
                 {
                     new { name = Setup, browser_download_url = Prefix + Setup, size = Payload.Length },
                     new { name = "SHA256SUMS.txt", browser_download_url = Prefix + "SHA256SUMS.txt", size = 100 }

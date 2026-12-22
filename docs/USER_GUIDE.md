@@ -33,6 +33,14 @@ With chat memory enabled, every three completed exchanges create a character-onl
 
 Upload a profile picture or use a public HTTPS image link. Linked photos refresh when displayed. Windows encrypts the local copy for the current account so it can be shown if the original is unavailable. Open **Characters and agents** to create a custom Agent profile with its own picture and instructions.
 
+Profile pictures support WebP, PNG, JPEG, GIF, and BMP. Characters can have optional age, gender, pronouns, background, and speaking style. **Global character rules** apply to all character chats, including existing conversations on their next reply. Recent chats has a single filter dropdown for the four views.
+
+## App lock
+
+Open **Settings → App lock** at the bottom of Settings. Set a password of at least ten characters and optionally enroll Windows Hello on Windows 11 if it is available. The app reopens at the unlock screen after setup. Use **Lock now** in the same settings section when you leave your PC. There is no recovery password.
+
+Once enabled, the database, avatar files, and diagnostic logs stay encrypted on disk. Database backups use the same encryption key and need the protected key configuration in `privacy.json` if you restore them outside the original profile. Downloaded model weights, runtime packages, and files you explicitly export remain ordinary files.
+
 ## Performance and accessibility
 
 Choose **Settings → Performance mode → Performance** to prioritize GPU offload. The next reply uses the updated engine settings. Performance mode uses a shorter automatic context for hybrid loads, and recovery can retry with more VRAM headroom or use CPU. Prompt-lookup acceleration is an optional experiment for a compatible discrete GPU. The speed gain depends on the model, hardware, and prompt.

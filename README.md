@@ -33,6 +33,7 @@ Screenshots show demo data in the app.
 - **Continue a capped reply** in the same message with checks for malformed output and interrupted tables.
 - **Work on a project** with local list, read, and file editing tools. Choose read-only, review each edit, or apply edits automatically in the selected folder.
 - **Personalize characters and agents** with profile pictures, a separate character chat view, and automatic character memory checkpoints.
+- **Protect local profile data** with an app password and optional Windows Hello. HereSprint encrypts chats, settings, profile pictures, and logs when the app lock is enabled.
 - **Tune performance** with CPU, Vulkan, or optional NVIDIA CUDA, plus Eco, Balanced, Performance, and Quality profiles.
 - **Pick reasoning effort** with a slider for supported models, and receive new versions automatically with checksum-verified background downloads and a one-click installer.
 

@@ -21,6 +21,7 @@ internal sealed class Downloads
     private readonly SemaphoreSlim _bandwidth = new(1, 1);
     private readonly Dictionary<string, Work> _running = new();
     private readonly object _sync = new();
+    public bool Busy { get { lock (_sync) return _running.Count > 0; } }
     private static readonly HttpClient Client = new(new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(15) })
     {
         Timeout = Timeout.InfiniteTimeSpan

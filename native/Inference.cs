@@ -336,7 +336,7 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
             try
             {
                 return await GenerateAsync(_worker!, loaded, settings, system, history, input, Write, cancel, json,
-                    reasoningBudget: json || partialReply is not null ? 0 : ReasoningBudget(settings.ReasoningEffort), partialReply, Think);
+                    reasoningBudget: json || partialReply is not null ? 0 : ReasoningBudget(settings.ReasoningEffort, input), partialReply, Think);
             }
             catch (Exception error) when ((error is EmptyReply or ReasoningLimit) && !wrote && !cancel.IsCancellationRequested)
             {
@@ -552,15 +552,22 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
         return false;
     }
 
-    internal static int ReasoningBudget(string? effort) => effort?.ToLowerInvariant() switch
+    internal static int ReasoningBudget(string? effort, string input = "")
     {
-        "none" or "off" => 0,
-        "minimal" => 128,
-        "low" => 256,
-        "high" => 3072,
-        "xhigh" or "max" => 4096,
-        _ => 1024
-    };
+        var (lower, upper) = effort?.ToLowerInvariant() switch
+        {
+            "none" or "off" => (0, 0),
+            "minimal" => (128, 384),
+            "low" => (384, 1024),
+            "high" => (2048, 5120),
+            "xhigh" or "max" => (2560, 6144),
+            _ => (1024, 3072)
+        };
+        int complexity = Math.Min(1200, input.Length);
+        if (Regex.IsMatch(input, @"\b(?:compare|explain|analyze|research|design|plan|derive|review|evaluate)\b", RegexOptions.IgnoreCase))
+            complexity = Math.Min(1200, complexity + 430);
+        return lower + (upper - lower) * complexity / 1200;
+    }
 
     internal static string? PreferredReasoningEffort(IReadOnlyList<string> levels, string? requested, bool direct)
     {

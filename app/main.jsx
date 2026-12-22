@@ -401,11 +401,11 @@ function App() {
             aria-current={page === key ? 'page' : undefined} onClick={() => navigate(key)}><Icon size={20} />
             <span>{label}</span>{key === 'downloads' && usableJobs.length > 0 && <span className="nav-count">{usableJobs.length}</span>}</button>)}</nav>
           <div className="recent"><h2>Recent chats</h2>
-            <div className="chat-filters" role="group" aria-label="Filter recent chats">
-              {[['all', 'All'], ['chat', 'Chat'], ['agent', 'Agent'], ['character', 'Characters']].map(([type, label]) =>
-                <button key={type} type="button" aria-pressed={chatFilter === type}
-                  onClick={() => setChatFilter(type)}>{label}</button>)}
-            </div>
+            <select className="chat-filter-select" aria-label="Filter recent chats" value={chatFilter}
+              onChange={event => setChatFilter(event.target.value)}>
+              <option value="all">All chats</option><option value="chat">Normal chats</option>
+              <option value="agent">Agent chats</option><option value="character">Character chats</option>
+            </select>
             {filteredChats.length === 0 && <p>No conversations in this view.</p>}
             {(chatFilter === 'character' ? [...characterGroups].map(([id, chats]) =>
               <details className="character-chat-group" key={id} open={chats.some(chat => chat.id === chatId) || undefined}>
@@ -498,7 +498,7 @@ function App() {
                   <div className="effort-popup-head"><span>Reasoning effort</span><strong>{effortTitle(prefs?.reasoningEffort || 'medium')}</strong></div>
                   <EffortSlider levels={effortLevels} value={prefs?.reasoningEffort || 'medium'}
                     disabled={!model || working} onCommit={setEffort} />
-                  <p className="effort-hint">Higher effort lets supported models think longer before answering.</p>
+                  <p className="effort-hint">The thinking budget adapts to the prompt and available context. HereSprint still interrupts repeating thoughts.</p>
                 </div>}
               </form>
               <span className="composer-note">Your chats stay on this PC.</span>
@@ -537,7 +537,7 @@ function App() {
           <Agent visible={page === 'agent'} models={installed} activeModel={model} toolbar={agentToolbar}
             profiles={state.presets.filter(profile => profile.kind === 'assistant')}
             selection={agentSelection} onChatId={setAgentChatId} onWorking={setAgentWorking} />
-          {page === 'settings' && <Settings key={JSON.stringify(prefs)} prefs={prefs} hardware={hardware}
+          {page === 'settings' && <Settings key={JSON.stringify(prefs)} prefs={prefs} hardware={hardware} appLock={state.appLock}
             save={next => act(() => applyPrefs(next))} act={act}
             installCuda={() => act(async () => {
               await call('cuda.install');
@@ -742,7 +742,7 @@ function Memory({ notes, enabled, act, update, confirm }) {
   </div></Transition>;
 }
 
-function Settings({ prefs, hardware, save, act, installCuda }) {
+function Settings({ prefs, hardware, save, act, installCuda, appLock }) {
   const [state, setState] = useState(prefs);
   const [installing, setInstalling] = useState(false);
   const set = (name, value) => setState(previous => ({ ...previous, [name]: value }));
@@ -799,6 +799,14 @@ function Settings({ prefs, hardware, save, act, installCuda }) {
         <button className="soft" onClick={() => act(() => call('folder', { kind: 'models' }))}><HardDrive size={16} /> Model folder</button>
         <button className="soft" onClick={() => act(() => call('backup'))}><Export size={16} /> Back up database</button>
       </div>
+    </section>
+    <section className="panel settings"><h2>App lock</h2>
+      <p className="subtle">{appLock
+        ? 'Chats, character data, profile pictures, and logs are protected on this PC.'
+        : 'Set a password to encrypt chats, character data, profile pictures, and logs. You can also enable Windows Hello if it is available.'}</p>
+      <button className="soft" type="button" onClick={() => act(() => call(appLock ? 'lock.now' : 'lock.configure'))}>
+        {appLock ? 'Lock now' : 'Set up app lock'}
+      </button>
     </section>
   </div></Transition>;
 }

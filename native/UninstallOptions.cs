@@ -145,7 +145,8 @@ internal sealed class UninstallOptions : Form
         {
             RemoveTree(Path.Combine(root, "avatars"));
             SqliteConnection.ClearAllPools();
-            foreach (var name in new[] { "heresprint.db-wal", "heresprint.db-shm", "heresprint.db-journal", "heresprint.db" })
+            foreach (var name in new[] { "heresprint.db-wal", "heresprint.db-shm", "heresprint.db-journal", "heresprint.db",
+                "diagnostics.log", "diagnostics.log.old", "privacy.json" })
                 RemoveFile(Path.Combine(root, name));
             var keep = remaining.Where(model => File.Exists(model.Path)).ToArray();
             if (keep.Length > 0)

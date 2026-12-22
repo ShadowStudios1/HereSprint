@@ -23,7 +23,8 @@ internal sealed record Job(string Id, ModelFile Model, string Status, long Recei
 internal sealed record Chat(string Id, string Title, string? Model, string? Profile, long Updated, string? Workspace = null);
 internal sealed record Turn(long Id, string Role, string Text, ReplyStats? Stats = null, string? Reasoning = null);
 internal sealed record Preset(string Id, string Name, string Prompt, string Kind,
-    string Description = "", string Greeting = "", bool RecallChats = true, string? AvatarUrl = null, string? AvatarKey = null);
+    string Description = "", string Greeting = "", bool RecallChats = true, string? AvatarUrl = null, string? AvatarKey = null,
+    string? Gender = null, int? Age = null, string? Pronouns = null, string? Background = null, string? SpeakingStyle = null);
 internal sealed record CharacterNote(long Id, string Text);
 internal sealed record CharacterCheckpoint(string Chat, long Through, string[] Facts, Turn[] Excerpts);
 internal sealed record RepositoryHit(string Id, DateTimeOffset? Updated, long Downloads, long Trending,

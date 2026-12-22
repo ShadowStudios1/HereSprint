@@ -108,6 +108,18 @@ try {
     Copy-Item -LiteralPath $llamaLicense -Destination $notices
     Copy-Item -LiteralPath 'docs/THIRD_PARTY.md' -Destination $notices
     Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $notices 'HereSprint-LICENSE.txt')
+    $skiaLicenses = Join-Path $notices 'SkiaSharp'
+    New-Item -ItemType Directory -Force $skiaLicenses | Out-Null
+    $assets = Get-Content -LiteralPath 'native/obj/project.assets.json' -Raw | ConvertFrom-Json
+    $packageRoots = $assets.packageFolders.PSObject.Properties.Name
+    foreach ($license in 'LICENSE.txt','THIRD-PARTY-NOTICES.txt') {
+        $file = $packageRoots | ForEach-Object { Join-Path $_ "skiasharp.nativeassets.win32/4.159.0/$license" } |
+            Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        if (!$file) { throw "Missing SkiaSharp notice: $license" }
+        Copy-Item -LiteralPath $file -Destination $skiaLicenses
+    }
+    & curl.exe -fLsS --retry 1 --max-time 30 'https://raw.githubusercontent.com/utelle/SQLite3MultipleCiphers/v2.8.0/LICENSE' -o (Join-Path $notices 'SQLite3MC-LICENSE.txt')
+    Assert-Exited 'Fetching the SQLite3 Multiple Ciphers license'
     Get-ChildItem -LiteralPath 'node_modules' -Recurse -File | Where-Object { $_.Name -match '^(?:LICEN[CS]E|COPYING|NOTICE)(?:\.|$)' } |
         ForEach-Object {
             $name = Get-RelativePath (Join-Path $project 'node_modules') $_.FullName

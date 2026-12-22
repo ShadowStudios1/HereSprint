@@ -24,6 +24,8 @@ internal sealed class MainWindow : Form
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, ModelFile> _catalog = new();
     private readonly string _root;
     private string? _changingChat;
+    private int _bridgeRequests;
+    public bool ReopenLocked { get; private set; }
     private readonly CancellationTokenSource _closing = new();
     private CancellationTokenSource? _search;
 
@@ -74,7 +76,9 @@ internal sealed class MainWindow : Form
         try
         {
             var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: Path.Combine(_root, "webview"));
-            await _web.EnsureCoreWebView2Async(environment);
+            var options = environment.CreateCoreWebView2ControllerOptions();
+            if (AppLock.ForRoot(_root)?.Enabled == true) options.IsInPrivateModeEnabled = true;
+            await _web.EnsureCoreWebView2Async(environment, options);
             var web = _web.CoreWebView2;
             web.SetVirtualHostNameToFolderMapping("heresprint.local", Path.Combine(AppContext.BaseDirectory, "ui"),
                 CoreWebView2HostResourceAccessKind.Deny);
@@ -154,7 +158,8 @@ internal sealed class MainWindow : Form
 
     private async void Receive(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
-        if (!Trusted(e.Source) || e.WebMessageAsJson.Length > 600_000) return;
+        if (_closing.IsCancellationRequested || !Trusted(e.Source) || e.WebMessageAsJson.Length > 600_000) return;
+        Interlocked.Increment(ref _bridgeRequests);
         string? id = null;
         try
         {
@@ -163,7 +168,7 @@ internal sealed class MainWindow : Form
             id = TextValue(root, "id");
             var command = TextValue(root, "command");
             var data = root.GetProperty("data").Clone();
-            object? result = command is "import" or "export" or "backup" or "open" or "folder" or "agent.folder" or "avatar.pick"
+            object? result = command is "import" or "export" or "backup" or "open" or "folder" or "agent.folder" or "avatar.pick" or "lock.configure" or "lock.now"
                 ? await LocalAction(command, data)
                 : await Task.Run(() => Run(command, data), _closing.Token);
             Post(new { id, result });
@@ -185,27 +190,49 @@ internal sealed class MainWindow : Form
             };
             Post(new { id, error });
         }
+        finally { Interlocked.Decrement(ref _bridgeRequests); }
     }
 
     private void Log(Exception error)
     {
         try
         {
+            string line = $"{DateTimeOffset.Now:O} {error.GetType().Name}: {error.Message}{Environment.NewLine}";
+            if (AppLock.ForRoot(_root) is { Enabled: true } privacy)
+            {
+                privacy.Log(line);
+                return;
+            }
             string file = Path.Combine(_root, "diagnostics.log");
             if (File.Exists(file) && new FileInfo(file).Length > 1_048_576) File.Move(file, file + ".old", true);
-            File.AppendAllText(file, $"{DateTimeOffset.Now:O} {error.GetType().Name}: {error.Message}{Environment.NewLine}");
+            File.AppendAllText(file, line);
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
+        catch (System.Security.Cryptography.CryptographicException) { }
+        catch (UserError) { }
     }
 
     private async Task<object?> LocalAction(string command, JsonElement data)
     {
         switch (command)
         {
+            case "lock.configure":
+            case "lock.now":
+                var privacy = AppLock.ForRoot(_root) ?? throw new UserError("The app lock is unavailable.");
+                if (_agent.Busy || _changingChat is not null || _downloads.Busy || Volatile.Read(ref _bridgeRequests) > 1)
+                    throw new UserError("Finish or stop the active task before locking.");
+                if (!privacy.Enabled)
+                {
+                    using var setup = new AppLockDialog(privacy, setup: true);
+                    if (setup.ShowDialog(this) != DialogResult.OK) return false;
+                }
+                ReopenLocked = true;
+                BeginInvoke(Close);
+                return true;
             case "avatar.pick":
                 using (var photo = new OpenFileDialog { Title = "Choose a profile picture",
-                    Filter = "Images (*.png;*.jpg;*.jpeg;*.gif;*.bmp)|*.png;*.jpg;*.jpeg;*.gif;*.bmp", CheckFileExists = true })
+                    Filter = "Images (*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp)|*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp", CheckFileExists = true })
                 {
                     if (photo.ShowDialog(this) != DialogResult.OK) return null;
                     return await Task.Run(() => _avatars.Stage(photo.FileName), _closing.Token);
@@ -283,7 +310,8 @@ internal sealed class MainWindow : Form
                     prefs = _store.Prefs, models = _store.Inventory(), chats = _store.Chats(),
                     jobs = _store.Jobs(), presets = _store.Presets(), memories = _store.Memories(),
                     onboarded = _store.Get<bool>("onboarded"), profileReviewed = _store.Get<bool>("setup.profileReviewed"),
-                    active = _engine.Active, systemSample = _systemSample, reasoning = ReasoningMap(), update = _updater.State
+                    active = _engine.Active, systemSample = _systemSample, reasoning = ReasoningMap(), update = _updater.State,
+                    appLock = AppLock.ForRoot(_root)?.Enabled == true
                 };
             case "snapshot":
                 return new { models = _store.Inventory(), chats = _store.Chats(), jobs = _store.Jobs(), active = _engine.Active,
@@ -443,6 +471,12 @@ internal sealed class MainWindow : Form
                 return _store.CharacterNotes(Character(data).Id);
             case "character.checkpoints":
                 return _store.CharacterCheckpoints(Character(data).Id);
+            case "character.rules":
+                return _store.Get<string>("character.rules") ?? "";
+            case "character.rules.save":
+                string rules = Optional(TextValue(data, "text", ""), 4000);
+                _store.Put("character.rules", rules);
+                return rules;
             case "avatar.read":
                 var photoProfile = _store.Preset(TextValue(data, "id"));
                 return photoProfile is null ? null : await _avatars.ReadAsync(photoProfile, _closing.Token);
@@ -461,7 +495,10 @@ internal sealed class MainWindow : Form
                 var stored = preset with { Id = string.IsNullOrWhiteSpace(preset.Id) ? Guid.NewGuid().ToString("N") : preset.Id,
                     Name = Limited(preset.Name ?? "", 70), Prompt = Limited(preset.Prompt ?? "", 5000),
                     Kind = existing?.Kind ?? (preset.Kind == "character" ? "character" : "assistant"),
-                    Description = Optional(preset.Description ?? "", 180), Greeting = Optional(preset.Greeting ?? "", 1600) };
+                    Description = Optional(preset.Description ?? "", 180), Greeting = Optional(preset.Greeting ?? "", 1600),
+                    Gender = Optional(preset.Gender ?? "", 40), Age = preset.Age is >= 0 and <= 9999 ? preset.Age : null,
+                    Pronouns = Optional(preset.Pronouns ?? "", 40), Background = Optional(preset.Background ?? "", 1600),
+                    SpeakingStyle = Optional(preset.SpeakingStyle ?? "", 500) };
                 stored = await _avatars.ApplyAsync(stored, existing, TextValue(data, "avatarAction", ""),
                     TextValue(data, "upload", ""), _closing.Token);
                 try { _store.SavePreset(stored); }

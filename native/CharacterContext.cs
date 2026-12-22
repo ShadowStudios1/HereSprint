@@ -4,8 +4,18 @@ internal static class CharacterContext
 {
     public static string Build(Storage store, Preset character, Chat chat, string input, bool useMemory)
     {
-        var system = $"You are roleplaying as {character.Name}. Speak as this character. Follow their characterization below. " +
-            $"Leave the user's dialogue and decisions to the user.\n\n{character.Prompt}";
+        string rules = store.Get<string>("character.rules") ?? "";
+        var system = $"You are roleplaying as {character.Name}. Speak as this character. Leave the user's dialogue and decisions to the user.";
+        if (rules.Length > 0)
+            system += "\n\nGlobal character rules apply in every character conversation and take precedence over conflicting character traits:\n" + rules;
+        system += "\n\nCharacter profile:\n" + character.Prompt;
+        var traits = new (string Label, string? Value)[]
+        {
+            ("Description", character.Description), ("Gender", character.Gender), ("Age", character.Age?.ToString()),
+            ("Pronouns", character.Pronouns), ("Background", character.Background), ("Speaking style", character.SpeakingStyle)
+        };
+        foreach (var (label, value) in traits)
+            if (!string.IsNullOrWhiteSpace(value)) system += $"\n{label}: {value}";
         if (!useMemory) return system;
 
         var notes = store.CharacterNotes(character.Id).Take(5).Select(note => Excerpt(note.Text, 240)).ToArray();

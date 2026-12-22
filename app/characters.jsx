@@ -30,6 +30,9 @@ export function CharacterBadge({ character, className = '' }) {
 
 export function Characters({ characters, agents, focused, focus, act, open, openAgent, update, confirm }) {
   const [edit, setEdit] = useState(null);
+  const [rulesOpen, setRulesOpen] = useState(false);
+  const [rules, setRules] = useState('');
+  const [rulesMessage, setRulesMessage] = useState('');
   const character = characters.find(item => item.id === focused);
   const change = (key, value) => setEdit(item => ({ ...item, [key]: value }));
 
@@ -66,6 +69,24 @@ export function Characters({ characters, agents, focused, focus, act, open, open
       <label htmlFor="character-persona">Personality and background</label>
       <textarea id="character-persona" value={edit.prompt} onChange={event => change('prompt', event.target.value)} required maxLength={5000}
         placeholder="Describe how they speak, what they know, and how they act." />
+      {edit.kind === 'character' && <fieldset className="avatar-fields character-traits">
+        <legend>Character details <small>Optional</small></legend>
+        <label htmlFor="character-gender">Gender</label>
+        <select id="character-gender" value={edit.gender || ''} onChange={event => change('gender', event.target.value)}>
+          <option value="">Unspecified</option><option>Woman</option><option>Man</option><option>Nonbinary</option>
+          <option>Genderfluid</option><option>Agender</option><option>Other</option>
+        </select>
+        <label htmlFor="character-age">Age in years</label>
+        <input id="character-age" type="number" min="0" max="9999" value={edit.age ?? ''}
+          onChange={event => change('age', event.target.value === '' ? null : Number(event.target.value))} />
+        <label htmlFor="character-pronouns">Pronouns</label>
+        <input id="character-pronouns" value={edit.pronouns || ''} maxLength={40} onChange={event => change('pronouns', event.target.value)} />
+        <label htmlFor="character-background">Background</label>
+        <textarea id="character-background" value={edit.background || ''} maxLength={1600} onChange={event => change('background', event.target.value)} />
+        <label htmlFor="character-speaking-style">Speaking style</label>
+        <textarea id="character-speaking-style" value={edit.speakingStyle || ''} maxLength={500}
+          onChange={event => change('speakingStyle', event.target.value)} />
+      </fieldset>}
       <fieldset className="avatar-fields">
         <legend>Profile picture</legend>
         <div className="inline-actions">
@@ -121,6 +142,33 @@ export function Characters({ characters, agents, focused, focus, act, open, open
         </div>
         <button className="soft" onClick={() => openAgent(item.id)}>Open in Agent <ArrowRight size={16} /></button>
       </article>)}</div>
+    </section>}
+    {!edit && <section className="panel character-rules">
+      <div className="section-label"><h2>Global character rules</h2><button className="soft" type="button"
+        aria-expanded={rulesOpen} onClick={() => {
+          if (rulesOpen) { setRulesOpen(false); return; }
+          act(async () => {
+            setRules(await call('character.rules'));
+            setRulesMessage('');
+            setRulesOpen(true);
+          });
+        }}>{rulesOpen ? 'Close rules' : 'Edit rules'}</button></div>
+      <p className="subtle">These rules apply to every character and take precedence over conflicting profile details.</p>
+      {rulesOpen && <form className="form-stack" onSubmit={event => {
+        event.preventDefault();
+        act(async () => {
+          setRules(await call('character.rules.save', { text: rules }));
+          setRulesMessage('Rules saved.');
+        });
+      }}>
+        <label htmlFor="character-global-rules">Rules for all characters</label>
+        <textarea id="character-global-rules" maxLength={4000} value={rules} onChange={event => {
+          setRules(event.target.value);
+          setRulesMessage('');
+        }} />
+        <div className="inline-actions"><button type="submit" className="primary">Save rules</button>
+          <span className="subtle" role="status">{rulesMessage}</span></div>
+      </form>}
     </section>}
   </div></Transition>;
 }

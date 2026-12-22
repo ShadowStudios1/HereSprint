@@ -5,6 +5,7 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        SQLitePCL.Batteries_V2.Init();
         if (args is ["--self-test", var models, var report])
         {
             SelfTest.RunAsync(models, report).GetAwaiter().GetResult();
@@ -26,23 +27,49 @@ internal static class Program
             return;
         }
         ApplicationConfiguration.Initialize();
-        if (args is ["--uninstall-options"])
+        string data = args is ["--data-dir", var location] ? Path.GetFullPath(location) :
+            args is ["--portable"] ? Path.Combine(AppContext.BaseDirectory, "HereSprintData") :
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "HereSprint", "Data");
+        bool restartLocked = false;
+        try
         {
-            try
+            Directory.CreateDirectory(data);
+            using var instance = new FileStream(Path.Combine(data, "heresprint.instance"), FileMode.OpenOrCreate,
+                FileAccess.ReadWrite, FileShare.None);
+            using var privacy = new AppLock(data);
+            AppLock.Current = privacy;
+            if (privacy.Enabled)
             {
-                using var form = new UninstallOptions(Path.Combine(Environment.GetFolderPath(
-                    Environment.SpecialFolder.LocalApplicationData), "HereSprint", "Data"));
+                using var unlock = new AppLockDialog(privacy, setup: false);
+                if (unlock.ShowDialog() != DialogResult.OK) { Environment.ExitCode = 1; return; }
+                privacy.EnsureProtected();
+            }
+            if (args is ["--uninstall-options"])
+            {
+                using var form = new UninstallOptions(data);
                 Environment.ExitCode = form.ShowDialog() == DialogResult.OK ? 0 : 1;
+                return;
             }
-            catch (Exception error)
+            using var window = new MainWindow(data);
+            Application.Run(window);
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            if (window.ReopenLocked)
             {
-                MessageBox.Show(error.Message, "Uninstall HereSprint", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                Environment.ExitCode = 1;
+                privacy.EnsureProtected();
+                restartLocked = true;
             }
-            return;
         }
-        var data = args is ["--data-dir", var location] ? Path.GetFullPath(location) :
-            args is ["--portable"] ? Path.Combine(AppContext.BaseDirectory, "HereSprintData") : null;
-        Application.Run(new MainWindow(data));
+        catch (Exception error)
+        {
+            MessageBox.Show(error.Message, "HereSprint", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            Environment.ExitCode = 1;
+        }
+        finally { AppLock.Current = null; }
+        if (restartLocked)
+        {
+            var start = new System.Diagnostics.ProcessStartInfo(Application.ExecutablePath) { UseShellExecute = false };
+            foreach (var arg in args) start.ArgumentList.Add(arg);
+            System.Diagnostics.Process.Start(start)?.Dispose();
+        }
     }
 }

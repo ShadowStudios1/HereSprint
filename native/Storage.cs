@@ -6,6 +6,7 @@ namespace HereSprint;
 internal sealed class Storage
 {
     private readonly string _connection;
+    private readonly string _password;
     public string Root { get; }
     public string Models { get; }
     public Preferences Prefs => Get<Preferences>("prefs") ?? new();
@@ -15,7 +16,9 @@ internal sealed class Storage
         Root = root;
         Models = Path.Combine(root, "models");
         Directory.CreateDirectory(Models);
-        _connection = new SqliteConnectionStringBuilder { DataSource = Path.Combine(root, "heresprint.db") }.ToString();
+        _password = AppLock.ForRoot(root)?.DatabasePassword ?? "";
+        _connection = new SqliteConnectionStringBuilder { DataSource = Path.Combine(root, "heresprint.db"), Password = _password,
+            Pooling = _password.Length == 0 }.ToString();
         using var connection = Open();
         Exec(connection, """
             PRAGMA journal_mode=WAL;
@@ -113,7 +116,7 @@ internal sealed class Storage
         var connection = new SqliteConnection(_connection);
         connection.Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;";
+        command.CommandText = "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY;";
         command.ExecuteNonQuery();
         return connection;
     }
@@ -366,8 +369,10 @@ internal sealed class Storage
     public void Backup(string target)
     {
         using var live = Open();
-        using var copy = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = target }.ToString());
+        using var copy = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = target, Password = _password,
+            Pooling = false }.ToString());
         copy.Open();
+        if (_password.Length > 0) Exec(copy, "PRAGMA user_version=1");
         live.BackupDatabase(copy);
     }
 }
