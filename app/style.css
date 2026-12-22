@@ -441,3 +441,38 @@ thead th { color: var(--muted); }
 .agent-event summary svg { vertical-align: middle; }
 .agent-event pre, .edit-review pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto;
   margin: 7px 0; padding: 9px; border-radius: 6px; font: 12px/1.55 Consolas, monospace; background: var(--base); }
+
+/* Update pill and reasoning-effort slider */
+.update-pill { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 0 9px; border-radius: 99px;
+  border: 1px solid var(--line-strong); background: var(--raised); color: var(--muted); font-size: 11px; font-weight: 600; }
+.update-pill.ready { color: var(--accent-text); background: var(--accent); border-color: transparent; cursor: pointer; }
+.update-pill.ready:hover { filter: brightness(1.08); }
+.update-pill:hover:not(.ready) { background: var(--hover); }
+.update-ring { --p: 0%; display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%;
+  background: conic-gradient(var(--accent) var(--p), var(--hover) 0); position: relative; }
+.update-ring::before { content: ""; position: absolute; inset: 2px; border-radius: 50%; background: var(--surface); }
+.update-ring svg { position: relative; z-index: 1; color: var(--accent); }
+.effort-bar { display: flex; align-items: center; gap: 12px; width: min(100%, 930px); margin: 8px auto 0;
+  padding: 7px 11px; border: 1px solid var(--line); border-radius: 11px; background: var(--surface); }
+.effort-title { flex: 0 0 auto; font-size: 11px; font-weight: 620; letter-spacing: .02em; color: var(--muted); }
+.effort-control { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.effort-range { --effort: 50%; position: relative; height: 20px; display: flex; align-items: center; }
+.effort-range input[type="range"] { position: relative; z-index: 2; width: 100%; height: 20px; margin: 0; padding: 0; appearance: none;
+  background: transparent; accent-color: transparent; cursor: pointer; }
+.effort-range input[type="range"]::-webkit-slider-runnable-track { height: 4px; border-radius: 99px;
+  background: linear-gradient(to right, var(--accent) var(--effort), var(--hover) var(--effort)); }
+.effort-range input[type="range"]::-webkit-slider-thumb { appearance: none; width: 13px; height: 13px; margin-top: -4.5px;
+  border-radius: 50%; background: var(--accent); border: 2px solid var(--base); box-shadow: 0 0 0 2px var(--accent-dim); }
+.effort-range input[type="range"]:disabled { opacity: .55; cursor: default; }
+.effort-ticks { position: absolute; z-index: 1; inset: 0; pointer-events: none; }
+.effort-ticks span { position: absolute; top: 50%; width: 3px; height: 3px; border-radius: 50%; background: var(--quiet); transform: translate(-50%, -50%); }
+.effort-ticks span.on { background: var(--accent-text); }
+.effort-labels { display: flex; justify-content: space-between; margin-top: -1px; }
+.effort-labels button { padding: 1px 4px; min-height: 0; border-radius: 5px; background: transparent; color: var(--quiet);
+  font-size: 10px; font-weight: 600; text-transform: capitalize; }
+.effort-labels button.on { color: var(--accent); background: var(--accent-dim); }
+.effort-labels button:hover:not(:disabled) { color: var(--text); }
+@media (max-width: 620px) {
+  .effort-bar { align-items: flex-start; flex-direction: column; gap: 5px; }
+  .effort-control { width: 100%; }
+}

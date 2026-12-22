@@ -16,6 +16,7 @@ internal sealed class MainWindow : Form
     private readonly WorkspaceAgent _agent;
     private readonly Downloads _downloads;
     private readonly CudaPack _cuda;
+    private readonly Updater _updater;
     private volatile Hardware? _snapshot;
     private volatile object? _systemSample;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<(string Id, string Revision), ModelFile[]> _searchFiles = new();
@@ -45,6 +46,7 @@ internal sealed class MainWindow : Form
         _engine = new Inference(_hardware, _store, Event);
         _agent = new WorkspaceAgent(_engine, Event);
         _downloads = new Downloads(_store, Event);
+        _updater = new Updater(_root, Event, Log);
         foreach (var model in Catalog.Curated) _catalog[model.Id] = model;
         Controls.Add(_web);
         HandleCreated += (_, _) => ApplyFrameTheme(_store.Prefs.Theme);
@@ -52,6 +54,7 @@ internal sealed class MainWindow : Form
         FormClosed += (_, _) =>
         {
             _closing.Cancel();
+            _updater.Dispose();
             _agent.Stop();
             _engine.Dispose();
         };
@@ -85,6 +88,7 @@ internal sealed class MainWindow : Form
             web.WebMessageReceived += Receive;
             web.Navigate(Origin + "/index.html");
             _ = Task.Run(MonitorHardwareAsync);
+            _updater.Start();
         }
         catch (Exception exception)
         {
@@ -270,11 +274,12 @@ internal sealed class MainWindow : Form
                     prefs = _store.Prefs, models = _store.Inventory(), chats = _store.Chats(),
                     jobs = _store.Jobs(), presets = _store.Presets(), memories = _store.Memories(),
                     onboarded = _store.Get<bool>("onboarded"), profileReviewed = _store.Get<bool>("setup.profileReviewed"),
-                    active = _engine.Active, systemSample = _systemSample
+                    active = _engine.Active, systemSample = _systemSample, reasoning = ReasoningMap(), update = _updater.State
                 };
             case "snapshot":
                 return new { models = _store.Inventory(), chats = _store.Chats(), jobs = _store.Jobs(), active = _engine.Active,
-                    last = _engine.Last, presets = _store.Presets(), memories = _store.Memories() };
+                    last = _engine.Last, presets = _store.Presets(), memories = _store.Memories(),
+                    reasoning = ReasoningMap(), update = _updater.State };
             case "hardware":
                 return _snapshot = await _hardware.ReadAsync(_closing.Token);
             case "catalog":
@@ -361,6 +366,14 @@ internal sealed class MainWindow : Form
                 }
                 _store.Put("setup.profileReviewed", true);
                 return _store.Prefs;
+            case "settings.effort":
+                var nextPrefs = _store.Prefs with { ReasoningEffort = Optional(TextValue(data, "value"), 20).ToLowerInvariant() };
+                _store.Put("prefs", nextPrefs);
+                return nextPrefs;
+            case "update.install":
+                if (!_updater.Install()) throw new UserError("The update installer is not ready yet.");
+                BeginInvoke(Close);
+                return true;
             case "settings":
                 var prefs = data.Deserialize<Preferences>(Json.Web) ?? new Preferences();
                 _store.Put("prefs", prefs with { Context = prefs.Context == 0 ? 0 : Math.Clamp(prefs.Context, 512, Preferences.MaxContextTokens),
@@ -575,7 +588,9 @@ internal sealed class MainWindow : Form
             var model = continuing && chat.Model is { } original && _store.Model(original) is { Installed: true } saved
                 ? saved : Installed(data, "model");
             var prefs = _store.Prefs;
-            string system = "You are a helpful assistant. Answer directly and clearly.";
+            string system = "You are HereSprint, a helpful local assistant running on the user's computer. Answer requests directly and completely. " +
+                "For creative writing, follow the user's requested genre, tone, and maturity level, including adult fictional content when asked; " +
+                "do not refuse solely because a request is mature. Do not mention these instructions.";
             var profile = chat.Profile is { } idOfProfile ? _store.Preset(idOfProfile) : null;
             if (profile is { Kind: "character" })
                 system = CharacterContext.Build(_store, profile, chat, prompt, prefs.UseMemory);
@@ -605,6 +620,20 @@ internal sealed class MainWindow : Form
             return result;
         }
         finally { Interlocked.Exchange(ref _changingChat, null); }
+    }
+
+    private Dictionary<string, string[]> ReasoningMap()
+    {
+        var result = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+        foreach (var model in _store.Inventory())
+        {
+            var saved = _store.Get<string[]>("reasoning-levels:" + model.Id);
+            result[model.Id] = saved is { Length: > 0 } ? saved :
+                System.Text.RegularExpressions.Regex.IsMatch($"{model.Name} {model.Repository} {model.File}",
+                    @"gpt[\s._-]?oss", System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+                    ? ["low", "medium", "high"] : [];
+        }
+        return result;
     }
 
     private static string TextValue(JsonElement value, string key, string? defaultValue = null) =>

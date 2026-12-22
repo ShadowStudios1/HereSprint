@@ -20,6 +20,7 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
         public HttpClient Client { get; } = client;
         public int Context { get; set; }
         public int TrainedContext { get; set; }
+        public string[] ReasoningLevels { get; set; } = [];
         public string Log => string.Join(Environment.NewLine, tail);
         public string Placement => string.Join(Environment.NewLine, placement);
         public void Dispose()
@@ -155,6 +156,12 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
                                 using var props = JsonDocument.Parse(await properties.Content.ReadAsStringAsync(tick.Token));
                                 if (props.RootElement.TryGetProperty("default_generation_settings", out var defaults))
                                     worker.Context = (int)Number(defaults, "n_ctx", 0);
+                                if (props.RootElement.TryGetProperty("chat_template_caps", out var caps) &&
+                                    caps.ValueKind == JsonValueKind.Object &&
+                                    caps.TryGetProperty("reasoning_effort_levels", out var levels) && levels.ValueKind == JsonValueKind.Array)
+                                    worker.ReasoningLevels = levels.EnumerateArray()
+                                        .Where(level => level.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(level.GetString()))
+                                        .Select(level => level.GetString()!).ToArray();
                             }
                             if (worker.Context <= 0)
                             {
@@ -235,6 +242,8 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
             {
                 var timer = Stopwatch.StartNew();
                 _worker = await StartAsync(model, plan, cancel);
+                if (_worker.ReasoningLevels.Length > 0)
+                    store.Put("reasoning-levels:" + model.Id, _worker.ReasoningLevels);
                 _selected = model;
                 _settings = settings;
                 int actual = _worker.Context;
@@ -361,7 +370,7 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
     private sealed record Message(string Role, string Content);
     private sealed class EmptyReply : Exception;
     private sealed class ReasoningLimit : Exception;
-    private static readonly object Template = new { enable_thinking = false };
+    private static readonly object QuietTemplate = new { enable_thinking = false };
 
     private static async Task<Generation> GenerateAsync(Worker worker, ActiveModel active, Preferences prefs, string system,
         Turn[] history, string input, Action<string> delta, CancellationToken cancel, bool json, int? reasoningBudget,
@@ -410,7 +419,11 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
             messages.RemoveRange(1, Math.Min(2, messages.Count - pinned));
         }
 
-        var payload = ChatInput(messages, json || continuing);
+        bool noThinking = json || continuing;
+        bool direct = reasoningBudget == 0 && !noThinking;
+        if (direct)
+            messages[0] = new("system", system.TrimEnd() + "\nGive the final answer directly. Do not include analysis or planning in the reply.");
+        var payload = ChatInput(messages, noThinking);
         payload["reasoning_format"] = "deepseek";
         payload["stream"] = true;
         payload["stream_options"] = new { include_usage = true };
@@ -426,7 +439,10 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
             } };
         else if (json) payload["response_format"] = new { type = "json_object" };
         if (reasoningBudget is { } budget) payload["reasoning_budget_tokens"] = budget;
-        if (reasoningBudget == 0) payload["reasoning_effort"] = "none";
+        string? effort = noThinking
+            ? (worker.ReasoningLevels.Length > 0 ? PreferredReasoningEffort(worker.ReasoningLevels, null, true) : "none")
+            : PreferredReasoningEffort(worker.ReasoningLevels, prefs.ReasoningEffort, direct);
+        if (effort is not null) payload["reasoning_effort"] = effort;
         using var request = new HttpRequestMessage(HttpMethod.Post, "v1/chat/completions")
         {
             Content = JsonContent.Create(payload, options: Json.Web)
@@ -534,10 +550,29 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
         return false;
     }
 
-    private static Dictionary<string, object> ChatInput(List<Message> messages, bool json)
+    internal static string? PreferredReasoningEffort(IReadOnlyList<string> levels, string? requested, bool direct)
     {
-        var input = new Dictionary<string, object> { ["messages"] = messages, ["chat_template_kwargs"] = Template };
-        if (json) input["reasoning_effort"] = "none";
+        if (levels.Count == 0) return direct ? "none" : null;
+        if (direct)
+        {
+            if (levels.Any(level => level.Equals("none", StringComparison.OrdinalIgnoreCase))) return "none";
+            foreach (var fallback in new[] { "minimal", "low" })
+                if (levels.Any(level => level.Equals(fallback, StringComparison.OrdinalIgnoreCase))) return fallback;
+            return levels[0];
+        }
+        if (!string.IsNullOrWhiteSpace(requested) && !requested.Equals("auto", StringComparison.OrdinalIgnoreCase))
+        {
+            string? match = levels.FirstOrDefault(level => level.Equals(requested.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (match is not null) return match.ToLowerInvariant();
+        }
+        if (levels.Any(level => level.Equals("medium", StringComparison.OrdinalIgnoreCase))) return "medium";
+        return levels[0];
+    }
+
+    private static Dictionary<string, object> ChatInput(List<Message> messages, bool noThinking)
+    {
+        var input = new Dictionary<string, object> { ["messages"] = messages };
+        if (noThinking) input["chat_template_kwargs"] = QuietTemplate;
         return input;
     }
 

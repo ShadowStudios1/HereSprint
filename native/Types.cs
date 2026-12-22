@@ -43,7 +43,7 @@ internal sealed record ReplyStats(double TokensPerSecond, double PromptPerSecond
 }
 internal sealed record Preferences(string Theme = "dark", string Performance = "balanced", string Backend = "auto",
     bool ReducedMotion = false, int Context = 0, double Temperature = 0.7, int MaxTokens = 0, bool UseMemory = true,
-    string Devices = "", bool PromptLookup = false)
+    string Devices = "", bool PromptLookup = false, string ReasoningEffort = "medium")
 {
     public const int MaxReplyTokens = 65536;
     public const int MaxContextTokens = 131072;

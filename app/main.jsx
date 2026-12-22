@@ -23,7 +23,7 @@ const starters = [
   ['Write something', 'Help me write a clear, friendly email. Ask me who it’s for and what I want to say.'],
   ['Work through code', 'Help me understand a piece of code. Ask me to paste it and tell you what I’m trying to do.'],
 ];
-const blank = { chats: [], models: [], jobs: [], memories: [], presets: [], active: null, last: null };
+const blank = { chats: [], models: [], jobs: [], memories: [], presets: [], active: null, last: null, reasoning: {}, update: null };
 
 function App() {
   const [state, setState] = useState(blank);
@@ -135,6 +135,7 @@ function App() {
     }
     if (event === 'hardware.sampleFailed') setSystemSample({ at: data.at, failed: true });
     if (event === 'stage') setStage(data.text);
+    if (event === 'update.state') setState(s => ({ ...s, update: data }));
     if (event === 'active') {
       setState(s => ({ ...s, active: data.id ? data : null }));
       setStage('');
@@ -162,6 +163,7 @@ function App() {
       }
     }
     if (event === 'delta') {
+      if (!data.reasoning) setStage('');
       setPending(previous => {
         if (previous?.id !== data.id) return previous;
         const field = data.reasoning ? 'reasoning' : 'reply';
@@ -196,6 +198,7 @@ function App() {
 
   const installed = state.models.filter(model => model.installed);
   const model = installed.find(item => item.id === modelId) || installed[0];
+  const effortLevels = state.reasoning?.[model?.id] || (/gpt[\s._-]?oss/i.test(model?.name || '') ? ['low', 'medium', 'high'] : []);
   const active = state.active;
   const rootChat = state.chats.find(chat => chat.id === chatId);
   const character = state.presets.find(profile => profile.id === rootChat?.profile && profile.kind === 'character');
@@ -342,6 +345,11 @@ function App() {
     notify('Settings saved.');
   }
 
+  function setEffort(value) {
+    setPrefs(previous => previous ? { ...previous, reasoningEffort: value } : previous);
+    act(async () => setPrefs(await call('settings.effort', { value })));
+  }
+
   return <MotionConfig reducedMotion={prefs?.reducedMotion ? 'always' : 'user'}>
     {!booted ? <div className="boot"><Mark /><h1>HereSprint</h1><Spin /></div> :
       setup ? <Onboarding hardware={hardware} catalog={catalog} busy={checking} selected={chosen}
@@ -376,7 +384,7 @@ function App() {
           <header className="topbar"><div className="topbar-start">
             <Tool label={sidebar ? 'Hide sidebar' : 'Show sidebar'} icon={List} onClick={() => setSidebar(s => !s)} />
             <span>{page === 'chat' && character ? character.name : pages.find(item => item[0] === page)?.[1]}</span></div>
-            <div className="topbar-end"><ActiveLabel active={active} stage={stage} />
+            <div className="topbar-end"><UpdatePill update={state.update} act={act} /><ActiveLabel active={active} stage={stage} />
               {page === 'agent' && <div ref={setAgentToolbar} />}
               {page === 'chat' && rootChat && <div className="topbar-tools">
                 {character && <Tool icon={BookmarkSimple} label={'Open ' + character.name + '’s memory'}
@@ -444,6 +452,8 @@ function App() {
                       disabled={!draft.trim() || !model || working}><ArrowUp weight="bold" size={20} /></button>}
                 </div>
               </form>
+              {effortLevels.length > 0 && <EffortSlider levels={effortLevels} value={prefs?.reasoningEffort || 'medium'}
+                disabled={!model || working} onCommit={setEffort} />}
               <span className="composer-note">Your chats stay on this PC.</span>
             </div>
           </section>}
@@ -538,6 +548,49 @@ function Bubble({ turn, character, remember, branch, notify, waiting, streaming,
       </div>}
     </div>
   </article>;
+}
+
+function UpdatePill({ update, act }) {
+  if (!update || !['downloading', 'ready', 'installing'].includes(update.status)) return null;
+  if (update.status === 'ready') return <button type="button" className="update-pill ready"
+    title={'Install HereSprint ' + update.version + ' and close the app'} onClick={() => act(() => call('update.install'))}>
+    <DownloadSimple size={15} weight="bold" /><span>{update.version}</span>
+  </button>;
+  if (update.status === 'installing') return <span className="update-pill" title="Starting the installer">
+    <DownloadSimple size={15} /><span>Installing…</span>
+  </span>;
+  const percent = Math.max(0, Math.min(100, update.progress || 0));
+  return <span className="update-pill" title={'Downloading HereSprint ' + update.version}>
+    <span className="update-ring" style={{ '--p': percent + '%' }} aria-hidden="true"><DownloadSimple size={12} /></span>
+    <span>{percent}%</span>
+  </span>;
+}
+
+function EffortSlider({ levels, value, onCommit, disabled }) {
+  const [draft, setDraft] = useState(value);
+  useEffect(() => { setDraft(value); }, [value]);
+  const found = levels.findIndex(level => level.toLowerCase() === String(draft).toLowerCase());
+  const index = found >= 0 ? found : Math.max(0, levels.findIndex(level => level.toLowerCase() === 'medium'));
+  const percent = levels.length > 1 ? index * 100 / (levels.length - 1) : 100;
+  const commit = next => {
+    setDraft(next);
+    if (next.toLowerCase() !== String(value).toLowerCase()) onCommit(next);
+  };
+  return <div className="effort-bar" role="group" aria-label="Reasoning effort">
+    <span className="effort-title">Reasoning effort</span>
+    <div className="effort-control">
+      <div className="effort-range" style={{ '--effort': percent + '%' }}>
+        <input type="range" min="0" max={levels.length - 1} step="1" value={index} disabled={disabled}
+          aria-label="Reasoning effort" aria-valuetext={levels[index]}
+          onChange={event => setDraft(levels[Number(event.target.value)])}
+          onPointerUp={() => commit(draft)} onKeyUp={() => commit(draft)} onTouchEnd={() => commit(draft)} onBlur={() => commit(draft)} />
+        <div className="effort-ticks" aria-hidden="true">{levels.map((level, i) => <span key={level}
+          className={i <= index ? 'on' : ''} style={{ left: levels.length > 1 ? (i * 100 / (levels.length - 1)) + '%' : '50%' }} />)}</div>
+      </div>
+      <div className="effort-labels">{levels.map((level, i) => <button type="button" key={level} disabled={disabled}
+        className={i === index ? 'on' : ''} onClick={() => commit(level)}>{level}</button>)}</div>
+    </div>
+  </div>;
 }
 
 function ReplyMetrics({ stats }) {

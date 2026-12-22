@@ -44,6 +44,25 @@ internal static class WorkflowTest
             string thought = "Next I need to list the same examples with the same wording again. ";
             if (!Inference.RepeatingReasoning(thought + thought) || Inference.RepeatingReasoning(thought))
                 throw new InvalidOperationException("The reasoning repetition check did not differentiate a loop from one pass.");
+            if (Inference.PreferredReasoningEffort(["low", "medium", "high"], "high", false) != "high" ||
+                Inference.PreferredReasoningEffort(["low", "medium", "high"], "medium", false) != "medium" ||
+                Inference.PreferredReasoningEffort(["low", "medium", "high"], "invalid", false) != "medium" ||
+                Inference.PreferredReasoningEffort(["low", "medium", "high"], "high", true) != "low" ||
+                Inference.PreferredReasoningEffort([], "medium", false) is not null ||
+                Inference.PreferredReasoningEffort([], "medium", true) != "none")
+                throw new InvalidOperationException("The reasoning effort selection did not respect the template capabilities.");
+            if (!Updater.TryParseVersion("v0.1.1", out var updateVersion) ||
+                updateVersion != new Version(0, 1, 1, 0) || Updater.IsNewer(new Version(0, 1, 1, 0), Updater.CurrentVersion()) ||
+                !Updater.IsNewer(new Version(0, 1, 2, 0), new Version(0, 1, 1, 0)) ||
+                Updater.ChecksumFor("abc  HereSprint-0.1.1-windows-x64-setup.exe\n",
+                    "HereSprint-0.1.1-windows-x64-setup.exe") is not null)
+                throw new InvalidOperationException("The updater version or checksum parsing failed.");
+            string hash = new('a', 64);
+            if (Updater.ChecksumFor($"{hash}  HereSprint-0.1.1-windows-x64-setup.exe\r\n",
+                    "HEREsprint-0.1.1-windows-x64-setup.exe") != hash)
+                throw new InvalidOperationException("The updater checksum lookup failed.");
+            if (new Preferences().ReasoningEffort != "medium")
+                throw new InvalidOperationException("The default reasoning effort is missing.");
             var (integer, memory) = HardwareProbe.BenchmarkSystem();
             if (!double.IsFinite(integer) || !double.IsFinite(memory) || integer <= 0 || memory <= 0)
                 throw new InvalidOperationException("The automatic hardware benchmark produced an invalid sample.");

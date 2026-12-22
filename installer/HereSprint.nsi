@@ -14,10 +14,10 @@ SetCompressor /SOLID lzma
 SetCompressorDictSize 16
 ShowInstDetails show
 ShowUninstDetails show
-VIProductVersion "0.1.0.0"
+VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "HereSprint"
 VIAddVersionKey "FileDescription" "HereSprint Windows Setup"
-VIAddVersionKey "FileVersion" "0.1.0"
+VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "HereSprint contributors"
 
 !define MUI_ICON "${APPICON}"
@@ -103,7 +103,7 @@ Section "HereSprint"
     SetRegView 64
     WriteRegStr HKCU "Software\HereSprint" "InstallPath" "$INSTDIR"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HereSprint" "DisplayName" "HereSprint"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HereSprint" "DisplayVersion" "0.1.0"
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HereSprint" "DisplayVersion" "${VERSION}"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HereSprint" "Publisher" "HereSprint"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HereSprint" "InstallLocation" "$INSTDIR"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HereSprint" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'

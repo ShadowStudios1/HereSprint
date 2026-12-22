@@ -5,10 +5,23 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 $project = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $project '.build'
-$release = Join-Path $project 'release/v0.1.0'
+[xml]$projectFile = Get-Content -LiteralPath (Join-Path $project 'native/HereSprint.csproj') -Raw
+$version = [string]($projectFile.Project.PropertyGroup | ForEach-Object { $_.Version } | Where-Object { $_ } | Select-Object -First 1)
+if (-not $version) { throw 'native/HereSprint.csproj is missing a Version value.' }
+$release = Join-Path $project "release/v$version"
 New-Item -ItemType Directory -Force -Path $build,$release | Out-Null
+
+function Get-RelativePath([string]$Base, [string]$Path) {
+    $prefix = [IO.Path]::GetFullPath($Base).TrimEnd('') + ''
+    $full = [IO.Path]::GetFullPath($Path)
+    if (!$full.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "$Path is outside $Base"
+    }
+    return $full.Substring($prefix.Length)
+}
 
 function Assert-Exited([string]$step) {
     if ($LASTEXITCODE -ne 0) { throw "$step stopped with exit code $LASTEXITCODE." }
@@ -95,7 +108,7 @@ try {
     Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $notices 'HereSprint-LICENSE.txt')
     Get-ChildItem -LiteralPath 'node_modules' -Recurse -File | Where-Object { $_.Name -match '^(?:LICEN[CS]E|COPYING|NOTICE)(?:\.|$)' } |
         ForEach-Object {
-            $name = [IO.Path]::GetRelativePath((Join-Path $project 'node_modules'), $_.FullName)
+            $name = Get-RelativePath (Join-Path $project 'node_modules') $_.FullName
             "--- $name ---"
             Get-Content -LiteralPath $_.FullName -Raw
         } | Set-Content -LiteralPath (Join-Path $notices 'FrontendLicenses.txt')
@@ -111,22 +124,30 @@ try {
     $vc = Get-MicrosoftSetup 'https://aka.ms/vc14/vc_redist.x64.exe' 'vc_redist.x64.exe'
     $uninstall = Join-Path $build 'uninstall-files.nsh'
     $commands = foreach ($file in Get-ChildItem -LiteralPath $payload -Recurse -File) {
-        'Delete "$INSTDIR\' + [IO.Path]::GetRelativePath($payload, $file.FullName) + '"'
+        'Delete "$INSTDIR\' + (Get-RelativePath $payload $file.FullName) + '"'
     }
     $commands += foreach ($folder in Get-ChildItem -LiteralPath $payload -Recurse -Directory | Sort-Object { $_.FullName.Length } -Descending) {
-        'RMDir "$INSTDIR\' + [IO.Path]::GetRelativePath($payload, $folder.FullName) + '"'
+        'RMDir "$INSTDIR\' + (Get-RelativePath $payload $folder.FullName) + '"'
     }
     $commands | Set-Content -LiteralPath $uninstall -Encoding utf8
     $suffix = if ($IncludeCuda) { '-CUDA' } else { '' }
-    $setup = Join-Path $release "HereSprint-0.1.0-windows-x64$suffix-setup.exe"
-    & $compiler /V3 "/DPAYLOAD=$payload" "/DSETUP=$setup" "/DWEBVIEW=$webview" "/DVCREDIST=$vc" "/DUNINSTALL_FILES=$uninstall" "/DAPPICON=$(Join-Path $project 'native/HereSprint.ico')" 'installer/HereSprint.nsi'
+    $setup = Join-Path $release "HereSprint-$version-windows-x64$suffix-setup.exe"
+    & $compiler /V3 "/DPAYLOAD=$payload" "/DSETUP=$setup" "/DVERSION=$version" "/DWEBVIEW=$webview" "/DVCREDIST=$vc" "/DUNINSTALL_FILES=$uninstall" "/DAPPICON=$(Join-Path $project 'native/HereSprint.ico')" 'installer/HereSprint.nsi'
     Assert-Exited 'Building the installer'
 
+    $artifacts = @($setup)
     if ($Portable) {
-        $zip = Join-Path $release "HereSprint-0.1.0-windows-x64$suffix-portable.zip"
+        $zip = Join-Path $release "HereSprint-$version-windows-x64$suffix-portable.zip"
         [System.IO.Compression.ZipFile]::CreateFromDirectory($payload, "$zip.incoming", [System.IO.Compression.CompressionLevel]::Fastest, $false)
         Move-Item -LiteralPath "$zip.incoming" -Destination $zip -Force
+        $artifacts += $zip
     }
+    $checksums = Join-Path $release 'SHA256SUMS.txt'
+    $lines = foreach ($artifact in $artifacts) {
+        $digest = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$digest  $([IO.Path]::GetFileName($artifact))"
+    }
+    [IO.File]::WriteAllText($checksums, (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
     Get-FileHash -LiteralPath $setup
 } finally {
     Pop-Location
