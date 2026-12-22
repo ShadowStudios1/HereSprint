@@ -14,10 +14,10 @@ SetCompressor /SOLID lzma
 SetCompressorDictSize 16
 ShowInstDetails show
 ShowUninstDetails show
-VIProductVersion "${VERSION}.0"
+VIProductVersion "${NUMVERSION}.0"
 VIAddVersionKey "ProductName" "HereSprint"
 VIAddVersionKey "FileDescription" "HereSprint Windows Setup"
-VIAddVersionKey "FileVersion" "${VERSION}"
+VIAddVersionKey "FileVersion" "${NUMVERSION}"
 VIAddVersionKey "LegalCopyright" "HereSprint contributors"
 
 !define MUI_ICON "${APPICON}"

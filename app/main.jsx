@@ -389,14 +389,13 @@ function App() {
             </div>)}
           </div>
           <div className="offline"><span className="status-dot ready" /> Runs on this PC</div>
-          <UpdateCenter update={state.update} onCheck={() => act(() => call('update.check'))}
-            onInstall={() => act(() => call('update.install'))} />
         </aside>
         <main className="workspace">
           <header className="topbar"><div className="topbar-start">
             <Tool label={sidebar ? 'Hide sidebar' : 'Show sidebar'} icon={List} onClick={() => setSidebar(s => !s)} />
             <span>{page === 'chat' && character ? character.name : pages.find(item => item[0] === page)?.[1]}</span></div>
-            <div className="topbar-end"><ActiveLabel active={active} stage={stage} />
+            <div className="topbar-end"><UpdateIcon update={state.update} onCheck={() => act(() => call('update.check'))}
+              onInstall={() => act(() => call('update.install'))} /><ActiveLabel active={active} stage={stage} />
               {page === 'agent' && <div ref={setAgentToolbar} />}
               {page === 'chat' && rootChat && <div className="topbar-tools">
                 {character && <Tool icon={BookmarkSimple} label={'Open ' + character.name + '’s memory'}
@@ -586,32 +585,25 @@ function formatLastChecked(value) {
     : 'Last check ' + date.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + time;
 }
 
-function UpdateCenter({ update, onCheck, onInstall }) {
+function UpdateIcon({ update, onCheck, onInstall }) {
   const status = update?.status || 'idle';
-  const percent = Math.max(0, Math.min(100, update?.progress || 0));
+  const percent = status === 'ready' ? 100 : Math.max(0, Math.min(100, update?.progress || 0));
   const busy = ['checking', 'downloading', 'installing'].includes(status);
-  const label = status === 'checking' ? 'Checking for updates…' :
+  const label = status === 'checking' ? 'Checking for updates' :
     status === 'downloading' ? 'Downloading v' + update.version + ' · ' + percent + '%' :
     status === 'ready' ? 'Install v' + update.version :
-    status === 'installing' ? 'Starting installer…' :
+    status === 'installing' ? 'Starting installer' :
     status === 'error' ? 'Update check failed' : 'Up to date';
-  const detail = formatLastChecked(update?.lastChecked);
-  return <div className="update-center" aria-live="polite">
-    <button type="button" className={'update-main ' + status} disabled={busy}
-      title={(status === 'ready' ? 'Close HereSprint and open the installer' : update?.error || 'Check GitHub for the latest version')}
-      onClick={status === 'ready' ? onInstall : onCheck}>
-      {status === 'downloading' ? <span className="update-ring" style={{ '--p': percent + '%' }} aria-hidden="true">
-        <DownloadSimple size={12} /></span> : busy ? <Spin size={15} /> :
-        <DownloadSimple size={15} weight={status === 'ready' ? 'bold' : 'regular'} />}
-      <span>{label}</span>
-    </button>
-    {status === 'downloading' && <div className="update-progress"><span style={{ width: percent + '%' }} /></div>}
-    <div className="update-meta">
-      <span title={detail}>{detail}</span>
-      <button type="button" className="text-btn update-check" disabled={busy || status === 'ready'}
-        title="Check for updates now" onClick={onCheck}><Repeat size={13} /> Check</button>
-    </div>
-  </div>;
+  const title = label + ' · ' + formatLastChecked(update?.lastChecked) +
+    (update?.error ? ' · ' + update.error : '') +
+    (status === 'ready' ? ' · Click to install' : status === 'idle' || status === 'error' ? ' · Click to check now' : '');
+  return <button type="button" className={'update-icon ' + status} disabled={busy} title={title} aria-label={title}
+    onClick={status === 'ready' ? onInstall : onCheck}>
+    <span className="update-ring" style={{ '--p': percent + '%' }} aria-hidden="true">
+      {status === 'checking' || status === 'installing' ? <Spin size={14} /> :
+        <DownloadSimple size={14} weight={status === 'ready' ? 'bold' : 'regular'} />}
+    </span>
+  </button>;
 }
 
 function EffortSlider({ levels, value, onCommit, disabled }) {

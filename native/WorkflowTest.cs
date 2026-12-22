@@ -51,17 +51,19 @@ internal static class WorkflowTest
                 Inference.PreferredReasoningEffort([], "medium", false) is not null ||
                 Inference.PreferredReasoningEffort([], "medium", true) != "none")
                 throw new InvalidOperationException("The reasoning effort selection did not respect the template capabilities.");
-            if (!Updater.TryParseVersion("v0.1.2", out var updateVersion) ||
-                updateVersion != new Version(0, 1, 2, 0) || Updater.IsNewer(new Version(0, 1, 2, 0), Updater.CurrentVersion()) ||
-                !Updater.IsNewer(new Version(0, 1, 5, 0), new Version(0, 1, 2, 0)) ||
-                !Updater.NeedsUpdate("v0.1.5", new Version(0, 1, 2, 0), out _) ||
-                Updater.NeedsUpdate("v0.1.2", new Version(0, 1, 2, 0), out _) ||
-                Updater.ChecksumFor("abc  HereSprint-0.1.1-windows-x64-setup.exe\n",
-                    "HereSprint-0.1.1-windows-x64-setup.exe") is not null)
+            var previous = new Updater.ParsedVersion(new Version(0, 1, 2, 0), "");
+            if (!Updater.TryParseVersion("v1.0.2b", out var tagged) || tagged.ToDisplayString() != "1.0.2b" ||
+                !Updater.NeedsUpdate("v1.0.2b", previous, out var next) || next.ToDisplayString() != "1.0.2b" ||
+                Updater.NeedsUpdate("v1.0.2b", tagged, out _) ||
+                !Updater.NeedsUpdate("v1.0.5", tagged, out _) ||
+                Updater.NeedsUpdate("v1.0.2", tagged, out _) ||
+                Updater.CurrentVersion().ToDisplayString() != "1.0.2b" ||
+                Updater.ChecksumFor("abc  HereSprint-1.0.2b-windows-x64-setup.exe\n",
+                    "HereSprint-1.0.2b-windows-x64-setup.exe") is not null)
                 throw new InvalidOperationException("The updater version or checksum parsing failed.");
             string hash = new('a', 64);
-            if (Updater.ChecksumFor($"{hash}  HereSprint-0.1.1-windows-x64-setup.exe\r\n",
-                    "HEREsprint-0.1.1-windows-x64-setup.exe") != hash)
+            if (Updater.ChecksumFor($"{hash}  HereSprint-1.0.2b-windows-x64-setup.exe\r\n",
+                    "HEREsprint-1.0.2b-windows-x64-setup.exe") != hash)
                 throw new InvalidOperationException("The updater checksum lookup failed.");
             if (new Preferences().ReasoningEffort != "medium")
                 throw new InvalidOperationException("The default reasoning effort is missing.");

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net.Http.Headers;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -33,7 +34,7 @@ internal sealed class Updater : IDisposable
         _root = root;
         _emit = emit;
         _log = log;
-        _client.DefaultRequestHeaders.UserAgent.ParseAdd("HereSprint/" + CurrentVersion());
+        _client.DefaultRequestHeaders.UserAgent.ParseAdd("HereSprint/" + CurrentVersion().ToDisplayString());
         _client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
     }
 
@@ -42,10 +43,12 @@ internal sealed class Updater : IDisposable
         get { lock (_sync) return _state; }
     }
 
-    public static Version CurrentVersion()
+    public static ParsedVersion CurrentVersion()
     {
+        string? info = typeof(Updater).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        if (TryParseVersion(info, out var parsed)) return parsed;
         var version = typeof(Updater).Assembly.GetName().Version ?? new Version(0, 0, 0, 0);
-        return new Version(version.Major, version.Minor, Math.Max(0, version.Build), Math.Max(0, version.Revision));
+        return new ParsedVersion(new Version(version.Major, version.Minor, Math.Max(0, version.Build), Math.Max(0, version.Revision)), "");
     }
 
     public void Start()
@@ -161,7 +164,7 @@ internal sealed class Updater : IDisposable
             string directory = Path.Combine(_root, "updates");
             Directory.CreateDirectory(directory);
             string destination = Path.Combine(directory, setupName);
-            string versionText = version.ToString(3);
+            string versionText = version.ToDisplayString();
             if (File.Exists(destination) && await HashMatchesAsync(destination, expected, cancel))
             {
                 _expectedHash = expected;
@@ -273,21 +276,46 @@ internal sealed class Updater : IDisposable
         return true;
     }
 
-    internal static bool TryParseVersion(string? tag, out Version version)
+    internal readonly record struct ParsedVersion(Version Numeric, string Suffix) : IComparable<ParsedVersion>
     {
-        version = new Version(0, 0, 0, 0);
+        public int CompareTo(ParsedVersion other)
+        {
+            int numeric = Numeric.CompareTo(other.Numeric);
+            if (numeric != 0) return numeric;
+            return string.Compare(Suffix, other.Suffix, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public string ToDisplayString() => Suffix.Length == 0
+            ? $"{Numeric.Major}.{Numeric.Minor}.{Math.Max(0, Numeric.Build)}"
+            : $"{Numeric.Major}.{Numeric.Minor}.{Math.Max(0, Numeric.Build)}{Suffix}";
+    }
+
+    internal static bool TryParseVersion(string? tag, out ParsedVersion version)
+    {
+        version = new ParsedVersion(new Version(0, 0, 0, 0), "");
         if (string.IsNullOrWhiteSpace(tag)) return false;
         string text = tag.Trim().TrimStart('v', 'V');
-        int suffix = text.IndexOfAny(['-', '+']);
-        if (suffix >= 0) text = text[..suffix];
-        if (!Version.TryParse(text, out var parsed)) return false;
-        version = new Version(parsed.Major, parsed.Minor, Math.Max(0, parsed.Build), Math.Max(0, parsed.Revision));
+        int build = text.IndexOf('+');
+        if (build >= 0) text = text[..build];
+        string suffix = "";
+        int dash = text.IndexOf('-');
+        if (dash >= 0)
+        {
+            string tail = text[(dash + 1)..];
+            if (Regex.IsMatch(tail, "^[A-Za-z]+$")) suffix = tail;
+            text = text[..dash];
+        }
+        var match = Regex.Match(text, @"^(\d+(?:\.\d+){0,3})([A-Za-z]*)$");
+        if (!match.Success || !Version.TryParse(match.Groups[1].Value, out var parsed)) return false;
+        suffix += match.Groups[2].Value;
+        version = new ParsedVersion(new Version(parsed.Major, parsed.Minor, Math.Max(0, parsed.Build), Math.Max(0, parsed.Revision)),
+            suffix.ToLowerInvariant());
         return true;
     }
 
-    internal static bool IsNewer(Version candidate, Version current) => candidate > current;
+    internal static bool IsNewer(ParsedVersion candidate, ParsedVersion current) => candidate.CompareTo(current) > 0;
 
-    internal static bool NeedsUpdate(string? latestTag, Version current, out Version version) =>
+    internal static bool NeedsUpdate(string? latestTag, ParsedVersion current, out ParsedVersion version) =>
         TryParseVersion(latestTag, out version) && IsNewer(version, current);
 
     internal static string? ChecksumFor(string sums, string fileName)
