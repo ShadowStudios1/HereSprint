@@ -14,10 +14,10 @@ SetCompressor /SOLID lzma
 SetCompressorDictSize 16
 ShowInstDetails show
 ShowUninstDetails show
-VIProductVersion "0.3.0.0"
+VIProductVersion "0.1.0.0"
 VIAddVersionKey "ProductName" "HereSprint"
 VIAddVersionKey "FileDescription" "HereSprint Windows Setup"
-VIAddVersionKey "FileVersion" "0.3.0"
+VIAddVersionKey "FileVersion" "0.1.0"
 VIAddVersionKey "LegalCopyright" "HereSprint contributors"
 
 !define MUI_ICON "${APPICON}"
@@ -29,7 +29,6 @@ VIAddVersionKey "LegalCopyright" "HereSprint contributors"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
-!insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
@@ -52,6 +51,15 @@ Function .onInit
   ${Else}
     StrCpy $Verification "yes"
   ${EndIf}
+FunctionEnd
+
+Function un.onInit
+  IfSilent done
+  IfFileExists "$INSTDIR\.verify" done 0
+  ExecWait '"$INSTDIR\HereSprint.exe" --uninstall-options' $0
+  StrCmp $0 "0" done
+  Abort
+  done:
 FunctionEnd
 
 Section "HereSprint"
@@ -95,7 +103,7 @@ Section "HereSprint"
     SetRegView 64
     WriteRegStr HKCU "Software\HereSprint" "InstallPath" "$INSTDIR"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HereSprint" "DisplayName" "HereSprint"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HereSprint" "DisplayVersion" "0.3.0"
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HereSprint" "DisplayVersion" "0.1.0"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HereSprint" "Publisher" "HereSprint"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HereSprint" "InstallLocation" "$INSTDIR"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HereSprint" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'

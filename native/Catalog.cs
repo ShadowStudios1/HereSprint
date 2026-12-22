@@ -43,7 +43,7 @@ internal sealed class Catalog
         }
         var fetchLimit = kind == "standard" ? Math.Min(limit * 2, 180) : limit;
         var url = $"{Hub}/api/models?filter=gguf&limit={fetchLimit}&sort={order}&direction=-1&search={Uri.EscapeDataString(search.Trim())}";
-        foreach (var field in new[] { "downloads", "trendingScore", "lastModified", "gated", "tags", "pipeline_tag" })
+        foreach (var field in new[] { "downloads", "trendingScore", "lastModified", "gated", "tags", "pipeline_tag", "sha" })
             url += $"&expand%5B%5D={field}";
         if (kind == "community")
         {
@@ -82,7 +82,8 @@ internal sealed class Catalog
             row.TryGetProperty("lastModified", out var date) && date.ValueKind == JsonValueKind.String &&
             date.TryGetDateTimeOffset(out var updated) ? updated : null,
             ReadCount(row, "downloads"), ReadCount(row, "trendingScore"), IsCommunity(id, row), IsGated(row),
-            row.TryGetProperty("pipeline_tag", out var task) && task.ValueKind == JsonValueKind.String ? task.GetString() : null);
+            row.TryGetProperty("pipeline_tag", out var task) && task.ValueKind == JsonValueKind.String ? task.GetString() : null,
+            row.TryGetProperty("sha", out var sha) && sha.ValueKind == JsonValueKind.String ? sha.GetString() : null);
     }
 
     private static long ReadCount(JsonElement row, string field) =>
@@ -103,7 +104,20 @@ internal sealed class Catalog
         if (revision is null || !Revision.IsMatch(revision)) throw new UserError("This repository has no downloadable revision.");
         var license = root.TryGetProperty("cardData", out var card) && card.ValueKind == JsonValueKind.Object &&
             card.TryGetProperty("license", out var label) && label.ValueKind == JsonValueKind.String ? label.GetString()! : "See model card";
-        using var tree = await GetAsync($"{Hub}/api/models/{encoded}/tree/{revision}?recursive=true", cancel);
+        var files = await ResolveFilesAsync(repository, revision, license, IsCommunity(repository, root), cancel);
+        if (files.Length == 0) throw new UserError("This repository has no verifiable, single-file GGUF model. Try another model or import a local GGUF.");
+        return files;
+    }
+
+    internal static Task<ModelFile[]> SearchFilesAsync(RepositoryHit hit, CancellationToken cancel) =>
+        hit.Revision is { } revision && Revision.IsMatch(revision)
+            ? ResolveFilesAsync(hit.Id, revision, "See model card", hit.Community, cancel)
+            : ResolveAsync(hit.Id, cancel);
+
+    private static async Task<ModelFile[]> ResolveFilesAsync(string repository, string revision, string license,
+        bool community, CancellationToken cancel)
+    {
+        using var tree = await GetAsync($"{Hub}/api/models/{SegmentPath(repository)}/tree/{revision}?recursive=true", cancel);
         var files = new List<ModelFile>();
         foreach (var item in tree.RootElement.EnumerateArray())
         {
@@ -115,9 +129,8 @@ internal sealed class Catalog
             if (hash is null || hash.Length != 64 || !hash.All(Uri.IsHexDigit)) continue;
             var quant = Quant.Match(name).Groups[1].Value;
             files.Add(Make(repository.Split('/')[1], string.IsNullOrEmpty(quant) ? "GGUF" : quant,
-                repository, revision, name, size, hash, license, IsCommunity(repository, root) ? "community" : "standard"));
+                repository, revision, name, size, hash, license, community ? "community" : "standard"));
         }
-        if (files.Count == 0) throw new UserError("This repository has no verifiable, single-file GGUF model. Try another model or import a local GGUF.");
         return files.OrderBy(file => file.Label.Equals("Q4_K_M", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
             .ThenBy(file => file.Bytes).DistinctBy(file => file.Id).ToArray();
     }

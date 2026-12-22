@@ -2,10 +2,11 @@ import { motion, useReducedMotion } from 'motion/react';
 import { ArrowDown, ArrowRight, Check, CircleNotch, ComputerTower, Cpu, Desktop, DownloadSimple,
   HardDrive, Lightning, Plus, ShieldCheck, X } from '@phosphor-icons/react';
 import { backendName, bytes } from './native';
+import brand from './brand.png';
 
 export function Mark({ small = false }) {
   return <span className={small ? 'mark mark-small' : 'mark'} aria-hidden="true">
-    <Lightning weight="fill" />
+    <img src={brand} alt="" />
   </span>;
 }
 

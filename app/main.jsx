@@ -1,12 +1,12 @@
 import { createRoot } from 'react-dom/client';
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { ArrowDown, ArrowRight, ArrowUp, BookmarkSimple, ChatCircleDots, Copy,
-  DownloadSimple, Export, FolderOpen, Gauge, GitBranch, HardDrive, Lightning, List,
-  Note, PencilSimple, Plus, Repeat, SealCheck, SlidersHorizontal, Sparkle, Square, Stack,
+  DownloadSimple, Export, FolderOpen, Gauge, GitBranch, HardDrive, List,
+  Note, PencilSimple, Plus, Repeat, SealCheck, SlidersHorizontal, TerminalWindow, Square, Stack,
   Trash, UserCircle, WarningCircle, X } from '@phosphor-icons/react';
-import Markdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { MarkdownReply } from './markdown';
+import { Agent } from './agent';
 import { backendName, bytes, call, subscribe } from './native';
 import { ActiveLabel, DownloadRow, Empty, HardwarePanel, Heading, Mark, Onboarding, Spin, Tool, Transition } from './ui';
 import { CharacterBadge, Characters } from './characters';
@@ -14,9 +14,9 @@ import { Models } from './library';
 import './style.css';
 
 const pages = [
-  ['chat', 'Chat', ChatCircleDots], ['models', 'Model library', Stack], ['characters', 'Characters', UserCircle],
+  ['chat', 'Chat', ChatCircleDots], ['agent', 'Agent', TerminalWindow], ['models', 'Model library', Stack], ['characters', 'Characters', UserCircle],
   ['downloads', 'Downloads', DownloadSimple], ['performance', 'Performance', Gauge],
-  ['memory', 'Memory', Note], ['assistants', 'Assistants', Sparkle], ['settings', 'Settings', SlidersHorizontal],
+  ['memory', 'Memory', Note], ['settings', 'Settings', SlidersHorizontal],
 ];
 const starters = [
   ['Explain a topic', 'Explain a topic I’m curious about in plain language. Ask me which one.'],
@@ -30,8 +30,15 @@ function App() {
   const [prefs, setPrefs] = useState(null);
   const [page, setPage] = useState('chat');
   const [setup, setSetup] = useState(false);
+  const [profileReviewed, setProfileReviewed] = useState(false);
+  const [firstProfile, setFirstProfile] = useState(null);
   const [booted, setBooted] = useState(false);
   const [hardware, setHardware] = useState(null);
+  const [systemSample, setSystemSample] = useState(null);
+  const [agentToolbar, setAgentToolbar] = useState(null);
+  const [agentSelection, setAgentSelection] = useState(null);
+  const [agentChatId, setAgentChatId] = useState('');
+  const [agentWorking, setAgentWorking] = useState(false);
   const [catalog, setCatalog] = useState([]);
   const [checking, setChecking] = useState(false);
   const [chosen, setChosen] = useState([]);
@@ -89,15 +96,44 @@ function App() {
       setState(s => ({ ...s, ...boot }));
       setPrefs(boot.prefs);
       setSetup(!boot.onboarded && !boot.models.some(model => model.installed));
-      setModelId(boot.chats[0]?.model || boot.models.find(model => model.installed)?.id || '');
-      if (boot.chats[0]) setChatId(boot.chats[0].id);
+      setProfileReviewed(Boolean(boot.profileReviewed));
+      const latestChat = boot.chats.find(chat => !chat.workspace);
+      setModelId(latestChat?.model || boot.models.find(model => model.installed)?.id || '');
+      if (latestChat) setChatId(latestChat.id);
+      if (boot.systemSample) setSystemSample(current => current || boot.systemSample);
       setBooted(true);
       refreshHardware();
     }).catch(e => notify(e.message, true));
     return () => { live = false; };
   }, [refreshHardware]);
 
+  useEffect(() => {
+    if (!setup || !hardware || profileReviewed) return;
+    let current = true;
+    act(async () => {
+      const recommendation = await call('setup.profile');
+      if (current) setFirstProfile(recommendation);
+    });
+    return () => { current = false; };
+  }, [setup, hardware, profileReviewed, act]);
+
+  async function chooseFirstProfile(apply) {
+    setPrefs(await call('setup.profile.save', { apply }));
+    setFirstProfile(null);
+    setProfileReviewed(true);
+  }
+
   useEffect(() => subscribe((event, data) => {
+    if (event === 'agent.chat') {
+      setState(s => ({ ...s, chats: [data, ...s.chats.filter(chat => chat.id !== data.id)] }));
+      setAgentChatId(data.id);
+      setStage('');
+    }
+    if (event === 'hardware.sample') {
+      setHardware(data.hardware);
+      setSystemSample(data);
+    }
+    if (event === 'hardware.sampleFailed') setSystemSample({ at: data.at, failed: true });
     if (event === 'stage') setStage(data.text);
     if (event === 'active') {
       setState(s => ({ ...s, active: data.id ? data : null }));
@@ -126,7 +162,11 @@ function App() {
       }
     }
     if (event === 'delta') {
-      setPending(previous => previous?.id === data.id ? { ...previous, reply: previous.reply + data.text } : previous);
+      setPending(previous => {
+        if (previous?.id !== data.id) return previous;
+        const field = data.reasoning ? 'reasoning' : 'reply';
+        return { ...previous, [field]: (previous[field] || '') + data.text };
+      });
     }
   }), [act]);
 
@@ -172,6 +212,12 @@ function App() {
   }
 
   async function selectChat(chat) {
+    if (chat.workspace) {
+      if (agentWorking && chat.id !== agentChatId) return;
+      if (chat.id !== agentChatId) setAgentSelection({ chat });
+      navigate('agent');
+      return;
+    }
     setChatId(chat.id);
     if (chat.model) setModelId(chat.model);
     setDraft('');
@@ -214,6 +260,24 @@ function App() {
     });
   }
 
+  async function continueReply(turn) {
+    if (!chatId || !model || pending) return;
+    const id = chatId;
+    setPending({ id, targetId: turn.id, reply: '' });
+    setFollowReply(false);
+    await act(async () => {
+      try {
+        const result = await call('chat.continue', { id, model: model.id, reply: turn.id });
+        if (current.current === id) setMessages(await call('chat.messages', { id }));
+        await refreshState();
+        setState(s => ({ ...s, last: result }));
+      } finally {
+        setPending(null);
+        setStage('');
+      }
+    });
+  }
+
   async function queue(ids, first = false) {
     if (!ids.length) { navigate('downloads'); return; }
     if (first || !installed.length) autoStart.current = true;
@@ -238,18 +302,19 @@ function App() {
   }), [active, hardware, checking, refreshHardware, state.last]);
 
   function confirm(title, text, run, label = 'Remove') { setDialog({ title, text, run, label }); }
-  function rename() {
-    if (!rootChat) return;
+  function rename(chat) {
+    if (!chat) return;
     setDialog({
-      title: 'Rename chat', label: 'Save name', initial: rootChat.title,
-      run: async (title) => { await call('chat.rename', { id: chatId, title }); await refreshState(); },
+      title: 'Rename chat', label: 'Save name', initial: chat.title,
+      run: async (title) => { await call('chat.rename', { id: chat.id, title }); await refreshState(); },
     });
   }
-  function removeChat() {
-    if (!rootChat) return;
+  function removeChat(chat) {
+    if (!chat) return;
     confirm('Delete this conversation?', 'This removes its messages from this PC.', async () => {
-      await call('chat.delete', { id: chatId });
-      setChatId('');
+      await call('chat.delete', { id: chat.id });
+      setChatId(currentChat => currentChat === chat.id ? '' : currentChat);
+      if (agentChatId === chat.id) setAgentSelection({ chat: null });
       await refreshState();
     }, 'Delete chat');
   }
@@ -272,7 +337,7 @@ function App() {
   }
 
   async function applyPrefs(next) {
-    const value = await call('settings', next);
+    const value = await call('settings', { ...next, maxTokens: next.maxTokens === '' ? 32 : next.maxTokens });
     setPrefs(value);
     notify('Settings saved.');
   }
@@ -291,8 +356,19 @@ function App() {
             <span>{label}</span>{key === 'downloads' && usableJobs.length > 0 && <span className="nav-count">{usableJobs.length}</span>}</button>)}</nav>
           <div className="recent"><h2>Recent chats</h2>
             {state.chats.length === 0 && <p>Your conversations appear here.</p>}
-            {state.chats.map(chat => <button key={chat.id} className={page === 'chat' && chat.id === chatId ? 'chosen-chat' : ''}
-              title={chat.title} onClick={() => selectChat(chat)}><ChatCircleDots size={15} /><span>{chat.title}</span></button>)}
+            {state.chats.map(chat => <div className="recent-row" key={chat.id}>
+              <button className={(page === 'chat' && chat.id === chatId) || (page === 'agent' && chat.id === agentChatId) ? 'chosen-chat' : ''}
+                disabled={!!chat.workspace && agentWorking && chat.id !== agentChatId}
+                title={chat.title} onClick={() => selectChat(chat)}>
+                {chat.workspace ? <TerminalWindow size={15} /> : <ChatCircleDots size={15} />}<span>{chat.title}</span>
+                {chat.workspace && <small className="agent-chat-tag">Agent</small>}
+              </button>
+              <div className="recent-actions">
+                <Tool icon={PencilSimple} label={'Rename ' + chat.title} onClick={() => rename(chat)} />
+                <Tool icon={Trash} label={'Delete ' + chat.title} disabled={pending?.id === chat.id || (agentWorking && agentChatId === chat.id)}
+                  onClick={() => removeChat(chat)} />
+              </div>
+            </div>)}
           </div>
           <div className="offline"><span className="status-dot ready" /> Runs on this PC</div>
         </aside>
@@ -301,12 +377,13 @@ function App() {
             <Tool label={sidebar ? 'Hide sidebar' : 'Show sidebar'} icon={List} onClick={() => setSidebar(s => !s)} />
             <span>{page === 'chat' && character ? character.name : pages.find(item => item[0] === page)?.[1]}</span></div>
             <div className="topbar-end"><ActiveLabel active={active} stage={stage} />
+              {page === 'agent' && <div ref={setAgentToolbar} />}
               {page === 'chat' && rootChat && <div className="topbar-tools">
                 {character && <Tool icon={BookmarkSimple} label={'Open ' + character.name + '’s memory'}
                   onClick={() => { setCharacterFocus(character.id); navigate('characters'); }} />}
-                <Tool icon={PencilSimple} label="Rename chat" onClick={rename} disabled={Boolean(pending)} />
+                <Tool icon={PencilSimple} label="Rename chat" onClick={() => rename(rootChat)} disabled={Boolean(pending)} />
                 <Tool icon={Export} label="Export chat" onClick={() => act(() => call('export', { id: chatId }))} />
-                <Tool icon={Trash} label="Delete chat" onClick={removeChat} disabled={Boolean(pending)} />
+                <Tool icon={Trash} label="Delete chat" onClick={() => removeChat(rootChat)} disabled={Boolean(pending)} />
               </div>}
             </div>
           </header>
@@ -325,10 +402,18 @@ function App() {
                   <div className="starter-row"><button className="primary" onClick={() => navigate('models')}>Find a model <ArrowRight size={17} /></button>
                     <button className="soft" onClick={importFile}><FolderOpen size={16} /> Import GGUF</button></div>}
               </Transition> : <div className="conversation">
-                {messages.map(turn => <Bubble key={turn.id} turn={turn} character={character}
-                  remember={character ? () => rememberTurn(turn) : undefined} branch={() => act(() => branch(turn))} notify={notify} />)}
-                {pending?.id === chatId && <><Bubble turn={{ role: 'user', text: pending.text }} notify={notify} />
-                  <Bubble turn={{ role: 'assistant', text: pending.reply }} character={character} waiting={!pending.reply} streaming notify={notify} /></>}
+                {messages.map((turn, index) => {
+                  const extending = pending?.id === chatId && pending.targetId === turn.id;
+                  const canContinue = !pending && !working && model && turn.role === 'assistant' &&
+                    index === messages.length - 1 && turn.stats?.canContinue;
+                  return <Bubble key={turn.id} turn={extending ? { ...turn, text: turn.text + pending.reply } : turn}
+                    character={character} streaming={extending} validating={extending} liveReasoning={extending ? pending.reasoning : undefined}
+                    resume={canContinue ? () => continueReply(turn) : undefined}
+                    remember={character ? () => rememberTurn(turn) : undefined} branch={() => act(() => branch(turn))} notify={notify} />;
+                })}
+                {pending?.id === chatId && !pending.targetId && <><Bubble turn={{ role: 'user', text: pending.text }} notify={notify} />
+                  <Bubble turn={{ role: 'assistant', text: pending.reply }} character={character} waiting={!pending.reply}
+                    streaming liveReasoning={pending.reasoning} notify={notify} /></>}
               </div>}
             </div>
             <div className="composer-wrap">
@@ -379,15 +464,15 @@ function App() {
                 await refreshState();
               })} />)}</div>
           </div></Transition>}
-          {page === 'performance' && <Performance {...reportOptions} model={model} working={working || !!pending}
+          {page === 'performance' && <Performance {...reportOptions} systemSample={systemSample} model={model} working={working || !!pending}
             act={act} start={() => setWorking(true)} end={() => { setWorking(false); setStage(''); }} />}
           {page === 'memory' && <Memory notes={state.memories} enabled={prefs.useMemory}
             act={act} update={notes => setState(s => ({ ...s, memories: notes }))} confirm={confirm} />}
           {page === 'characters' && <Characters characters={state.presets.filter(profile => profile.kind === 'character')}
             focused={characterFocus} focus={setCharacterFocus} act={act} open={preset => newChat(preset)}
             update={presets => setState(s => ({ ...s, presets }))} confirm={confirm} />}
-          {page === 'assistants' && <Assistants presets={state.presets.filter(profile => profile.kind !== 'character')} act={act} open={preset => newChat(preset)}
-            update={presets => setState(s => ({ ...s, presets }))} confirm={confirm} />}
+          <Agent visible={page === 'agent'} models={installed} activeModel={model} toolbar={agentToolbar}
+            selection={agentSelection} onChatId={setAgentChatId} onWorking={setAgentWorking} />
           {page === 'settings' && <Settings key={JSON.stringify(prefs)} prefs={prefs} hardware={hardware}
             save={next => act(() => applyPrefs(next))} act={act}
             installCuda={() => act(async () => {
@@ -403,29 +488,46 @@ function App() {
       {notice.error ? <WarningCircle size={20} /> : <SealCheck size={20} />}<span>{notice.text}</span>
       <Tool label="Dismiss notification" icon={X} onClick={() => setNotice(null)} />
     </motion.div>}</AnimatePresence>
+    {setup && firstProfile && !profileReviewed && <div className="modal-backdrop">
+      <section role="dialog" aria-modal="true" aria-labelledby="first-profile-title" className="modal first-profile">
+        <Mark small />
+        <h2 id="first-profile-title">Recommended settings</h2>
+        <p><strong>{profileLabel(firstProfile.mode)}</strong> is recommended for this PC. {firstProfile.reason}</p>
+        <p className="subtle">HereSprint can choose the graphics backend, conversation window, and reply length for each model.</p>
+        <div className="inline-actions">
+          <button className="soft" onClick={() => act(() => chooseFirstProfile(false))}>Keep current settings</button>
+          <button className="primary" autoFocus onClick={() => act(() => chooseFirstProfile(true))}>Apply recommended</button>
+        </div>
+      </section>
+    </div>}
     {dialog && <Confirmation dialog={dialog} close={() => setDialog(null)} act={act} />}
   </MotionConfig>;
 }
 
-const MarkdownReply = memo(function MarkdownReply({ text }) {
-  return <Markdown skipHtml remarkPlugins={[remarkGfm]} components={{
-    a: ({ children }) => <span className="inactive-link">{children}</span>,
-    img: ({ alt }) => <span>[{alt || 'Image'}]</span>,
-  }}>{text}</Markdown>;
-});
+function profileLabel(profile) {
+  return { eco: 'Eco', balanced: 'Balanced', performance: 'Performance', quality: 'Quality' }[profile] || 'Balanced';
+}
 
-function Bubble({ turn, character, remember, branch, notify, waiting, streaming }) {
+function Bubble({ turn, character, remember, branch, notify, waiting, streaming, resume, liveReasoning, validating }) {
   const fromUser = turn.role === 'user';
+  const reasoning = [turn.reasoning, liveReasoning].filter(Boolean).join('\n\n');
   return <article className={'bubble ' + (fromUser ? 'user' : 'assistant')}>
-    {!fromUser && (character ? <CharacterBadge character={character} className="character-message-avatar" /> :
-      <span className="avatar"><Lightning size={17} weight="fill" /></span>)}
+    {!fromUser && (character ? <CharacterBadge character={character} className="character-message-avatar" /> : <Mark small />)}
     <div className="bubble-body">
       {!fromUser && <span className="speaker">{character?.name || 'HereSprint'}</span>}
+      {!fromUser && reasoning.trim() && <details className="model-reasoning">
+        <summary>Model thinking</summary>
+        <pre>{reasoning}</pre>
+      </details>}
       {waiting ? <div className="thinking"><span /><span /><span /><span className="sr-only">Preparing response</span></div> :
         fromUser ? <div className="plain-message">{turn.text}</div> :
         <div className="formatted-reply"><MarkdownReply text={turn.text} />
           {streaming && <span className="cursor" aria-hidden="true" />}</div>}
       {turn.stats && !streaming && <ReplyMetrics stats={turn.stats} />}
+      {validating && <p className="subtle" role="status">Preparing and checking continuation…</p>}
+      {resume && <button className="soft continue-reply" type="button" onClick={resume}>
+        <ArrowDown size={16} /> Continue response
+      </button>}
       {!waiting && !streaming && <div className="bubble-tools">
         <Tool icon={Copy} label="Copy message" onClick={async () => {
           try { await navigator.clipboard.writeText(turn.text); notify('Message copied.'); }
@@ -442,6 +544,8 @@ function ReplyMetrics({ stats }) {
   return <div className="reply-metrics" aria-label="Reply performance">
     {stats.tokensPerSecond > 0 && <strong>{stats.tokensPerSecond.toFixed(1)} tokens/s</strong>}
     {stats.tokens > 0 && <span>{stats.tokens} generated tokens</span>}
+    {stats.finishReason === 'length' && stats.tokenBudget > 0 &&
+      <span title="Available after the prompt for the last generation">Last pass limit {stats.tokenBudget.toLocaleString()} tokens · {stats.context.toLocaleString()} context</span>}
     {stats.promptPerSecond > 0 && <span>{stats.promptPerSecond.toFixed(1)} prompt tokens/s</span>}
     {stats.firstTokenSeconds > 0 && <span>{stats.firstTokenSeconds.toFixed(2)} s to first text</span>}
     {stats.elapsedSeconds > 0 && <span>{stats.elapsedSeconds.toFixed(2)} s total</span>}
@@ -450,7 +554,7 @@ function ReplyMetrics({ stats }) {
   </div>;
 }
 
-function Performance({ active, hardware, checking, refreshHardware, last, model, working, start, end, act }) {
+function Performance({ active, hardware, checking, refreshHardware, last, model, working, start, end, act, systemSample }) {
   const [samples, setSamples] = useState([]);
   async function benchmark() {
     start();
@@ -468,6 +572,8 @@ function Performance({ active, hardware, checking, refreshHardware, last, model,
         <dl className="stat-lines"><div><dt>Model</dt><dd>{active?.name || 'Idle'}</dd></div>
           <div><dt>Backend</dt><dd>{active ? backendName(active.backend) + ' · ' + active.device : '—'}</dd></div>
           {active?.modelLayers != null && <div><dt>Layers offloaded</dt><dd>{active.gpuLayers} / {active.modelLayers}</dd></div>}
+          {active?.profile && <div><dt>Active profile</dt><dd>{profileLabel(active.profile)} · {active.threads} CPU threads · batch {active.batch}</dd></div>}
+          {active?.promptLookup && <div><dt>Acceleration</dt><dd>Prompt lookup</dd></div>}
           <div><dt>Load time</dt><dd>{active ? active.loadSeconds.toFixed(1) + ' s' : '—'}</dd></div>
           <div><dt>Last reply speed</dt><dd>{last?.tokensPerSecond ? last.tokensPerSecond.toFixed(1) + ' tokens/s' : '—'}</dd></div>
           <div><dt>First token</dt><dd>{last?.firstTokenSeconds ? last.firstTokenSeconds.toFixed(2) + ' s' : '—'}</dd></div>
@@ -475,6 +581,16 @@ function Performance({ active, hardware, checking, refreshHardware, last, model,
         <button className="soft" disabled={!active || working} onClick={() => act(() => call('model.unload'))}>Unload model</button>
       </section>
     </div>
+    <section className="panel benchmark">
+      <h2>Automatic system benchmark</h2>
+      <p className="subtle">Samples CPU speed, memory copy speed and available RAM, VRAM and storage every minute.</p>
+      {systemSample?.failed ? <p className="subtle">The last check failed. HereSprint will retry automatically.</p> :
+        systemSample ? <dl className="stat-lines">
+          <div><dt>Last check</dt><dd>{new Date(systemSample.at).toLocaleTimeString()}</dd></div>
+          <div><dt>Single-thread integer test</dt><dd>{Math.round(systemSample.integerMillionPerSecond)} million iterations/s</dd></div>
+          <div><dt>Memory copy test</dt><dd>{Math.round(systemSample.copyMiBPerSecond).toLocaleString()} MiB/s</dd></div>
+        </dl> : <p className="subtle">Collecting the first sample…</p>}
+    </section>
     <section className="panel benchmark"><div className="section-label"><h2>Compare backends</h2><button className="primary" disabled={!model || working}
       onClick={benchmark}>{working ? <Spin /> : <Gauge size={17} />} Run benchmark</button></div>
       <p className="subtle">Runs the same short prompt on each compatible backend using the selected model.</p>
@@ -504,33 +620,6 @@ function Memory({ notes, enabled, act, update, confirm }) {
   </div></Transition>;
 }
 
-function Assistants({ presets, act, open, update, confirm }) {
-  const [edit, setEdit] = useState(null);
-  const field = (name, value) => setEdit(s => ({ ...s, [name]: value }));
-  return <Transition className="page-scroll"><div className="content">
-    <Heading title="Assistants" text="Save instructions for a task or writing style."
-      actions={<button className="soft" onClick={() => setEdit({ id: '', name: '', prompt: '', kind: 'assistant' })}><Plus size={18} /> New assistant</button>} />
-    {edit && <form className="panel form-stack" onSubmit={event => { event.preventDefault(); act(async () => {
-      update(await call('preset.save', edit)); setEdit(null);
-    }); }}>
-      <label htmlFor="assistant-name">Name</label><input id="assistant-name" value={edit.name} onChange={e => field('name', e.target.value)} maxLength={70} required />
-      <label htmlFor="assistant-instructions">Instructions</label><textarea id="assistant-instructions" value={edit.prompt}
-        onChange={e => field('prompt', e.target.value)} maxLength={5000} required />
-      <div className="inline-actions"><button className="primary">Save assistant</button>
-        <button className="text-btn" type="button" onClick={() => setEdit(null)}>Cancel</button></div>
-    </form>}
-    {!presets.length && !edit && <Empty icon={Sparkle} title="No saved assistants" text="Create an assistant to reuse its instructions across chats." />}
-    <div className="model-list">{presets.map(preset => <div className="model-row" key={preset.id}>
-      <span className="model-glyph mint"><Sparkle size={21} /></span><div className="model-desc"><strong>{preset.name}</strong>
-        <div className="model-meta clipped">{preset.prompt}</div></div>
-      <button className="soft" onClick={() => act(() => open(preset.id))}>Start chat <ArrowRight size={15} /></button>
-      <Tool icon={PencilSimple} label={'Edit ' + preset.name} onClick={() => setEdit(preset)} />
-      <Tool icon={Trash} label={'Delete ' + preset.name} onClick={() => confirm('Delete this assistant?', 'Existing conversations remain on this PC.',
-        async () => update(await call('preset.delete', { id: preset.id })), 'Delete assistant')} />
-    </div>)}</div>
-  </div></Transition>;
-}
-
 function Settings({ prefs, hardware, save, act, installCuda }) {
   const [state, setState] = useState(prefs);
   const [installing, setInstalling] = useState(false);
@@ -547,6 +636,12 @@ function Settings({ prefs, hardware, save, act, installCuda }) {
     <section className="panel settings"><h2>Inference</h2>
       <label>Performance mode <select value={state.performance} onChange={e => set('performance', e.target.value)}>
         <option value="eco">Eco</option><option value="balanced">Balanced</option><option value="performance">Performance</option><option value="quality">Quality</option></select></label>
+      <p className="subtle">{{
+        eco: 'Fewer CPU threads, smaller batches, and more graphics memory reserved for other apps.',
+        balanced: 'Moderate CPU and graphics usage for everyday chat.',
+        performance: 'More CPU threads, larger prompt batches, and more aggressive graphics offload.',
+        quality: 'Prioritizes a larger automatic conversation window.'
+      }[state.performance]}</p>
       {state.performance === 'performance' && <label>Experiment with prompt-lookup acceleration
         <input type="checkbox" checked={Boolean(state.promptLookup)} onChange={e => set('promptLookup', e.target.checked)} /></label>}
       <label>Compute backend <select value={state.backend} onChange={e => setState(s => ({ ...s, backend: e.target.value, devices: '' }))}>
@@ -565,9 +660,12 @@ function Settings({ prefs, hardware, save, act, installCuda }) {
           set('devices', (chosen.includes(device.id) ? chosen.filter(id => id !== device.id) : [...chosen, device.id]).join(','))} />
           {device.name}</label>)}<small>Leave all clear to select automatically.</small></div></div>}
       <label>Conversation window <select value={state.context} onChange={e => set('context', Number(e.target.value))}>
-        {[0, 512, 1024, 2048, 4096, 8192, 16384, 32768].map(num => <option key={num} value={num}>{num ? num.toLocaleString() + ' tokens' : 'Automatic'}</option>)}</select></label>
-      <label>Maximum reply length <input type="number" min="32" max="8192" value={state.maxTokens}
-        onChange={e => set('maxTokens', Number(e.target.value))} /></label>
+        {[0, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072].map(num => <option key={num} value={num}>{num ? num.toLocaleString() + ' tokens' : 'Automatic'}</option>)}</select></label>
+      <label>Automatic reply length <input type="checkbox" checked={state.maxTokens === 0}
+        onChange={e => set('maxTokens', e.target.checked ? 0 : 8192)} /></label>
+      {state.maxTokens !== 0 && <label>Maximum reply length <input type="number" min="32" max="65536" value={state.maxTokens}
+        onChange={e => set('maxTokens', e.target.value === '' ? '' : Math.max(1, Number(e.target.value)))} /></label>}
+      <p className="subtle">The conversation window includes the prompt, history, and reply. Automatic settings choose a budget from the model and available memory.</p>
       <label>Creativity <span className="range-wrap"><input type="range" min="0" max="2" step="0.05" value={state.temperature}
         aria-label="Creativity" onChange={e => set('temperature', Number(e.target.value))} />{state.temperature.toFixed(2)}</span></label>
       <p className="subtle">Engine changes apply the next time you send a message.</p>

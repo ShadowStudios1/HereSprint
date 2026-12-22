@@ -93,8 +93,8 @@ function Discovery({ act, install, select, models, status }) {
     const timer = setTimeout(async () => {
       setSearch(s => ({ ...s, waiting: true, error: null }));
       try {
-        const hits = await call('discover', { query, sort, kind, limit });
-        if (current) setSearch({ waiting: false, hits, error: null });
+        const result = await call('discover', { query, sort, kind, limit });
+        if (current) setSearch({ ...result, waiting: false, error: null });
       } catch (error) {
         if (current && !error.cancelled) setSearch({ waiting: false, hits: [], error: error.message });
       }
@@ -143,34 +143,34 @@ function Discovery({ act, install, select, models, status }) {
       text="Open the repository to see its GGUF variants and download sizes." /> :
       <>
         <div className="section-label catalog-status"><span role="status">
-          {search.waiting ? <><Spin size={16} /> Searching Hugging Face…</> :
-            !search.error && <><span className="status-dot ready" /> {search.hits.length} live {search.hits.length === 1 ? 'result' : 'results'}</>}
+          {search.waiting ? <><Spin size={16} /> Checking GGUF sizes against this PC…</> :
+            !search.error && <><span className="status-dot ready" /> {search.hits.length} compatible {search.hits.length === 1 ? 'repository' : 'repositories'}</>}
         </span>
           {kind === 'community' && <small>Publisher-labeled uncensored or abliterated models</small>}
         </div>
+        {!search.waiting && !!search.unverified && <p className="subtle" role="status">
+          Couldn’t verify {search.unverified} {search.unverified === 1 ? 'repository' : 'repositories'}. Refresh to retry.
+        </p>}
         {search.error ? <div role="alert" className="catalog-error"><WarningCircle size={20} /><p>{search.error}</p>
           <button className="soft" onClick={() => setReload(value => value + 1)}>Retry</button></div> :
-          !search.waiting && !search.hits.length ? <Empty icon={MagnifyingGlass} title="No matching GGUF repositories"
-            text="Try a shorter name, a different model type, or a direct repository link." /> :
-          <div className="model-list" aria-busy={search.waiting}>{search.hits.map(hit => {
+          !search.waiting && !search.hits.length ? <Empty icon={MagnifyingGlass} title="No compatible GGUF repositories found"
+            text="Try a shorter search, a different model type, or show more models if available." /> :
+          <div className="model-list" aria-busy={search.waiting}>{search.hits.map(({ hit, smallestBytes }) => {
             const [publisher, title] = hit.id.split('/');
             return <article className="model-row catalog-result" key={hit.id}>
               <span className={'model-glyph ' + (hit.community ? 'orchid' : 'mint')}><Stack size={20} /></span>
               <div className="model-desc">
                 <div className="name-line"><strong>{title}</strong>
                   {hit.community && <span className="catalog-tag community">Uncensored</span>}
-                  {hit.gated && <span className="catalog-tag">Access required</span>}
                 </div>
-                <div className="model-meta">{publisher} <i /> {count.format(hit.downloads)} downloads
+                <div className="model-meta">{publisher} <i /> Fits from {bytes(smallestBytes)} <i /> {count.format(hit.downloads)} downloads
                   {hit.updated && <><i /> Updated {date.format(new Date(hit.updated))}</>}</div>
               </div>
-              {hit.gated ? <button className="soft" onClick={() => act(() => call('open', { url: destination(hit.id) }))}>
-                Open source <ArrowSquareOut size={16} /></button> :
-                <button className="soft" onClick={() => setRepository(hit.id)} aria-label={'Choose GGUF files for ' + title}>
-                  Choose GGUF <ArrowRight size={15} /></button>}
+              <button className="soft" onClick={() => setRepository(hit.id)} aria-label={'Choose GGUF files for ' + title}>
+                Choose GGUF <ArrowRight size={15} /></button>
             </article>;
           })}</div>}
-        {!search.waiting && search.hits.length >= limit && limit < 96 && <div className="catalog-more">
+        {!search.waiting && search.canExpand && <div className="catalog-more">
           <button className="soft" onClick={() => setLimit(value => Math.min(96, value + 30))}>Show more models</button>
         </div>}
       </>}
@@ -181,7 +181,7 @@ function GgufFiles({ repository, act, install, select, models, status, close }) 
   const [files, setFiles] = useState(null);
   const [error, setError] = useState('');
   const [filter, setFilter] = useState('all');
-  const [fitOnly, setFitOnly] = useState(false);
+  const [fitOnly, setFitOnly] = useState(true);
   const [selected, setSelected] = useState([]);
   const [index, setIndex] = useState(0);
   useEffect(() => {
@@ -198,7 +198,7 @@ function GgufFiles({ repository, act, install, select, models, status, close }) 
   const rows = files?.map(entry => ({ ...entry, quant: quantization(entry.model) })) ?? [];
   const quantizations = [...new Set(rows.map(row => row.quant))];
   const visible = rows.filter(row => (filter === 'all' || row.quant === filter) &&
-    (!fitOnly || ['excellent', 'hybrid', 'cpu'].includes(row.fit.tier)));
+    (!fitOnly || row.fit.tier !== 'blocked'));
   const download = rows.filter(({ model, fit }) => selected.includes(model.id) &&
     !installedIds.has(model.id) && !queueStates.includes(status(model.id)) && fit.tier !== 'blocked');
   const total = download.reduce((sum, row) => sum + row.model.bytes, 0);

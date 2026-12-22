@@ -1,4 +1,6 @@
 using System.Runtime.InteropServices;
+using System.Buffers;
+using System.Diagnostics;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
@@ -26,6 +28,37 @@ internal sealed class HardwareProbe(string modelPath)
     }
 
     public static long DiskAvailable(string path) => new DriveInfo(Path.GetPathRoot(Path.GetFullPath(path))!).AvailableFreeSpace;
+
+    internal static (double IntegerMillionPerSecond, double CopyMiBPerSecond) BenchmarkSystem()
+    {
+        // Warm the same workload before measuring it, then keep the recurring sample small.
+        uint seed = IntegerWork(1);
+        var watch = Stopwatch.StartNew();
+        seed = IntegerWork(seed);
+        double rate = 0.5 / watch.Elapsed.TotalSeconds;
+        const int size = 8 * (int)MiB;
+        var source = ArrayPool<byte>.Shared.Rent(size);
+        var destination = ArrayPool<byte>.Shared.Rent(size);
+        try
+        {
+            source.AsSpan(0, size).Fill((byte)seed);
+            Buffer.BlockCopy(source, 0, destination, 0, size);
+            watch.Restart();
+            for (int pass = 0; pass < 4; pass++) Buffer.BlockCopy(source, 0, destination, 0, size);
+            return (rate, 32 / watch.Elapsed.TotalSeconds);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(source);
+            ArrayPool<byte>.Shared.Return(destination);
+        }
+    }
+
+    private static uint IntegerWork(uint value)
+    {
+        for (int i = 0; i < 500_000; i++) value = unchecked(value * 1664525u + 1013904223u);
+        return value;
+    }
 
     public async Task<Hardware> ReadAsync(CancellationToken token = default)
     {
@@ -118,12 +151,37 @@ internal sealed class HardwareProbe(string modelPath)
     public static RuntimePlan[] Plans(Hardware hw, ModelFile model, Preferences prefs)
     {
         var fit = Estimate(model, hw, true);
-        int context = prefs.Context > 0 ? Math.Clamp(prefs.Context, 512, 32768) :
+        int context = prefs.Context > 0 ? Math.Clamp(prefs.Context, 512, Preferences.MaxContextTokens) :
             prefs.Performance switch { "eco" => 1024, "quality" => Math.Max(4096, fit.Context), _ => fit.Context };
         bool performance = prefs.Performance == "performance";
         if (performance && prefs.Context == 0 && fit.Tier is "hybrid" or "tight")
             context = 1024;
-        int threads = prefs.Performance == "eco" ? Math.Max(1, hw.Threads / 2) : hw.Threads;
+        if (prefs.Context == 0)
+        {
+            long graphics = hw.Cuda.Concat(hw.Vulkan).Where(device => !IsShared(device))
+                .Select(device => Math.Max(0, device.Free - GiB)).DefaultIfEmpty().Max();
+            long spare = Math.Max(0, hw.Free + graphics - model.Bytes - GiB);
+            int extra = spare switch
+            {
+                >= 64 * GiB => 131072,
+                >= 32 * GiB => 65536,
+                >= 16 * GiB => 32768,
+                >= 8 * GiB => 16384,
+                >= 4 * GiB => 8192,
+                _ => context
+            };
+            if (prefs.MaxTokens == 0 && prefs.Performance != "eco") context = Math.Max(context, extra);
+            if (prefs.MaxTokens > context / 2)
+                context = Math.Max(context, Math.Min(Preferences.MaxContextTokens, prefs.MaxTokens + 2048));
+        }
+        int safeContext = prefs.Context == 0 ? Math.Min(context, 1024) : context;
+        int threads = prefs.Performance switch
+        {
+            "eco" => Math.Max(1, hw.Threads / 2),
+            "performance" => Math.Clamp(hw.Logical - 2, hw.Threads, Math.Max(hw.Threads, 24)),
+            _ => hw.Threads
+        };
+        int cpuBatch = prefs.Performance switch { "eco" => 96, "performance" => 384, _ => 256 };
         var choices = new List<RuntimePlan>();
         foreach (var (backend, devices) in new[] { ("cuda", hw.Cuda), ("vulkan", hw.Vulkan) })
         {
@@ -131,24 +189,40 @@ internal sealed class HardwareProbe(string modelPath)
             var devicesBySpeed = devices.OrderBy(IsShared).ThenByDescending(device => device.Free).ToArray();
             var manual = prefs.Devices.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             var selected = manual.Length > 0 ? devicesBySpeed.Where(device => manual.Contains(device.Id)).ToArray() : [];
+            if (manual.Length > 0 && selected.Length != manual.Length) continue;
             if (selected.Length == 0 && devicesBySpeed.Length > 0) selected = [devicesBySpeed[0]];
             if (selected.Length == 0) continue;
             var ids = string.Join(',', selected.Select(device => device.Id));
             bool discrete = selected.All(device => !IsShared(device));
-            int reserve = discrete ? (performance ? 384 : 576) : 850;
-            int batch = fit.Tier == "excellent" && performance ? 512 : 256;
+            int reserve = prefs.Performance == "eco" ? 1100 : discrete ? (performance ? 384 : 576) : 850;
+            int batch = performance ? 512 : cpuBatch;
             if (performance && discrete && prefs.PromptLookup)
                 choices.Add(new(backend, ids, context, threads, batch, false, reserve, true));
             choices.Add(new(backend, ids, context, threads, batch, false, reserve));
-            choices.Add(new(backend, ids, Math.Min(context, 1024), threads, 128, true, 1200));
+            if (prefs.Context == 0 && context >= 8192)
+                choices.Add(new(backend, ids, Math.Max(4096, context / 2), threads, 128, true, 950));
+            choices.Add(new(backend, ids, safeContext, threads, 128, true, 1200));
         }
-        var cpu = new RuntimePlan("cpu", "none", context, threads, 256, false);
-        var cpuSafe = new RuntimePlan("cpu", "none", Math.Min(context, 1024), threads, 64, true);
+        if (prefs.Backend is not ("auto" or "cpu") || prefs.Devices.Length > 0)
+            return [.. choices.Distinct()];
+        var cpu = new RuntimePlan("cpu", "none", context, threads, cpuBatch, false);
+        var cpuSafe = new RuntimePlan("cpu", "none", safeContext, threads, 64, true);
         if (prefs.Backend == "auto" && prefs.Performance is "balanced" or "eco" &&
             model.Bytes <= 950 * MiB && hw.Free > model.Bytes + 1250 * MiB)
             choices.InsertRange(0, [cpu, cpuSafe]);
         else
             choices.AddRange([cpu, cpuSafe]);
         return [.. choices.Distinct()];
+    }
+
+    public static (string Mode, string Reason) RecommendProfile(Hardware hw)
+    {
+        long dedicated = hw.Cuda.Concat(hw.Vulkan).Where(device => !IsShared(device))
+            .Select(device => device.Free).DefaultIfEmpty().Max();
+        if (dedicated >= 4 * GiB && hw.Free >= 5 * GiB)
+            return ("performance", "A discrete GPU and available RAM leave room for larger batches and more offloading.");
+        if (hw.Total <= 8 * GiB && dedicated < 2 * GiB)
+            return ("eco", "Keep more memory and CPU time available for other apps on this PC.");
+        return ("balanced", "Use the available graphics and CPU resources with headroom for other apps.");
     }
 }

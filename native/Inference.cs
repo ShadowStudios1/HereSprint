@@ -18,6 +18,8 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
     {
         public Process Process { get; } = process;
         public HttpClient Client { get; } = client;
+        public int Context { get; set; }
+        public int TrainedContext { get; set; }
         public string Log => string.Join(Environment.NewLine, tail);
         public string Placement => string.Join(Environment.NewLine, placement);
         public void Dispose()
@@ -31,7 +33,7 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
     private readonly SemaphoreSlim _gate = new(1, 1);
     private Worker? _worker;
     private ModelFile? _selected;
-    private (string Backend, string Devices, string Performance, int Context, bool PromptLookup)? _settings;
+    private (string Backend, string Devices, string Performance, int Context, int ReplyTarget, bool PromptLookup)? _settings;
     private readonly object _cancelLock = new();
     private CancellationTokenSource? _current;
     public ActiveModel? Active { get; private set; }
@@ -90,7 +92,8 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
             "--model", model.Path!, "--host", "127.0.0.1", "--port", port.ToString(), "--no-webui",
             "--parallel", "1", "--ctx-size", plan.Context.ToString(), "--threads", plan.Threads.ToString(),
             "--threads-batch", plan.Threads.ToString(), "--batch-size", plan.Batch.ToString(), "--ubatch-size", Math.Min(plan.Batch, 256).ToString(),
-            "--fit", "on", "--fit-target", plan.ReserveMiB.ToString(), "--fit-ctx", "512",
+            "--fit", "on", "--fit-target", plan.ReserveMiB.ToString(), "--fit-ctx",
+            plan.Context.ToString(),
             "--flash-attn", "auto", "--device", plan.Device, "--offline"
         };
         if (plan.Backend == "cpu") args.AddRange(["--n-gpu-layers", "0"]);
@@ -106,7 +109,8 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
             queue.Enqueue(eventArgs.Data);
             while (queue.Count > 60) queue.TryDequeue(out _);
             if (eventArgs.Data.Contains("offload", StringComparison.OrdinalIgnoreCase) ||
-                eventArgs.Data.Contains("n_ctx_per_seq", StringComparison.Ordinal))
+                eventArgs.Data.Contains("n_ctx_per_seq", StringComparison.Ordinal) ||
+                eventArgs.Data.Contains("n_ctx_slot", StringComparison.Ordinal))
             {
                 placement.Enqueue(eventArgs.Data);
                 while (placement.Count > 32) placement.TryDequeue(out _);
@@ -139,7 +143,27 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
                     if (status.IsSuccessStatusCode)
                     {
                         using var authorized = await client.GetAsync("v1/models", tick.Token);
-                        if (authorized.IsSuccessStatusCode) return worker;
+                        if (authorized.IsSuccessStatusCode)
+                        {
+                            using var info = JsonDocument.Parse(await authorized.Content.ReadAsStringAsync(tick.Token));
+                            if (info.RootElement.TryGetProperty("data", out var models) && models.GetArrayLength() > 0 &&
+                                models[0].TryGetProperty("meta", out var meta))
+                                worker.TrainedContext = (int)Number(meta, "n_ctx_train", 0);
+                            using var properties = await client.GetAsync("props", tick.Token);
+                            if (properties.IsSuccessStatusCode)
+                            {
+                                using var props = JsonDocument.Parse(await properties.Content.ReadAsStringAsync(tick.Token));
+                                if (props.RootElement.TryGetProperty("default_generation_settings", out var defaults))
+                                    worker.Context = (int)Number(defaults, "n_ctx", 0);
+                            }
+                            if (worker.Context <= 0)
+                            {
+                                var match = Regex.Match(worker.Placement, @"(?:n_ctx_slot|n_ctx_per_seq)\s*=\s*(\d+)");
+                                if (match.Success) worker.Context = int.Parse(match.Groups[1].Value);
+                            }
+                            if (worker.Context <= 0) throw new UserError("The runtime did not report its active context window.");
+                            return worker;
+                        }
                     }
                 }
                 catch (HttpRequestException) { }
@@ -175,12 +199,15 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
     private async Task<ActiveModel> LoadInternalAsync(ModelFile model, Preferences prefs, CancellationToken cancel)
     {
         if (model.Path is null || !File.Exists(model.Path)) throw new UserError("Install or import this model first.");
-        var settings = (prefs.Backend, prefs.Devices, prefs.Performance, prefs.Context, prefs.PromptLookup);
+        var settings = (prefs.Backend, prefs.Devices, prefs.Performance, prefs.Context,
+            prefs.Context == 0 ? prefs.MaxTokens : 0, prefs.PromptLookup);
         if (_worker is not null && !_worker.Process.HasExited && _selected?.Id == model.Id && _settings == settings && Active is not null)
             return Active;
         Clear();
         var hardware = await probe.ReadAsync(cancel);
         var plans = HardwareProbe.Plans(hardware, model, prefs);
+        if (plans.Length == 0)
+            throw new UserError("The selected compute backend or graphics devices are unavailable. Check the driver or choose Automatic.");
         if (prefs.Backend == "auto" && prefs.Performance != "performance" && model.Bytes <= 950 * HardwareProbe.MiB &&
             string.IsNullOrEmpty(prefs.Devices) &&
             store.Get<BenchmarkRecord>("tuning:v1:" + model.Id) is { } measured &&
@@ -197,8 +224,10 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
         if (fit.Tier == "blocked")
             throw new UserError("This PC currently has too little available memory for that model. Choose a smaller model or close other apps.");
         var reasons = new List<string>();
-        foreach (var plan in plans)
+        var attempts = new List<RuntimePlan>(plans);
+        for (int index = 0; index < attempts.Count; index++)
         {
+            var plan = attempts[index];
             cancel.ThrowIfCancellationRequested();
             if (plan.Backend == "cpu" && model.Bytes + 450 * HardwareProbe.MiB > hardware.Free) continue;
             emit("stage", new { text = reasons.Count == 0 ? "Loading model" : $"Recovering with {plan.Backend.ToUpperInvariant()}", backend = plan.Backend });
@@ -208,14 +237,26 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
                 _worker = await StartAsync(model, plan, cancel);
                 _selected = model;
                 _settings = settings;
-                int actual = plan.Context;
-                var match = Regex.Match(_worker.Placement, @"n_ctx_per_seq\s*=\s*(\d+)");
-                if (match.Success && int.TryParse(match.Groups[1].Value, out int parsed) && parsed > 0) actual = parsed;
+                int actual = _worker.Context;
+                if (_worker.TrainedContext is > 0 and var trained && actual > trained)
+                {
+                    if (prefs.Context > 0)
+                        throw new UserError($"This model supports {trained:N0} context tokens. Settings requested {prefs.Context:N0}.");
+                    if (plan.Context == trained)
+                        throw new UserError($"The runtime exceeded the model's {trained:N0}-token context limit.");
+                    attempts.Insert(index + 1, plan with { Context = trained });
+                    reasons.Add($"Adjusted to the model's {trained:N0}-token context limit.");
+                    Clear();
+                    continue;
+                }
+                if (prefs.Context > 0 && actual != prefs.Context)
+                    throw new UserError($"The runtime loaded {actual:N0} context tokens. Settings requested {prefs.Context:N0}.");
                 var layers = Regex.Match(_worker.Placement, @"offloaded\s+(\d+)\s*/\s*(\d+)\s+layers", RegexOptions.IgnoreCase);
                 Active = new(model.Id, model.Name, plan.Backend, plan.Device, actual, plan.Threads,
                     timer.Elapsed.TotalSeconds, reasons.Count > 0, reasons.LastOrDefault(),
                     layers.Success ? int.Parse(layers.Groups[1].Value) : null,
-                    layers.Success ? int.Parse(layers.Groups[2].Value) : null);
+                    layers.Success ? int.Parse(layers.Groups[2].Value) : null,
+                    plan.Batch, plan.Speculative, prefs.Performance);
                 emit("active", Active);
                 return Active;
             }
@@ -225,7 +266,9 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
                 Clear();
             }
         }
-        throw new UserError(reasons.LastOrDefault() ?? "There is too little free memory to start this model.");
+        string message = reasons.LastOrDefault() ?? "There is too little free memory to start this model.";
+        if (prefs.Context > 0) message = $"Could not load the requested {prefs.Context:N0}-token context. " + message;
+        throw new UserError(message);
     }
 
     private async Task<T> Exclusive<T>(Func<CancellationToken, Task<T>> work)
@@ -264,61 +307,129 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
     }
 
     public Task<Generation> SendAsync(ModelFile model, Preferences prefs, string system, Turn[] history, string input,
-        Action<string> delta) => Exclusive(async cancel =>
+        Action<string> delta, bool json = false, string? partialReply = null, Action<string>? reasoningDelta = null) => Exclusive(async cancel =>
     {
         var active = await LoadInternalAsync(model, prefs, cancel);
         bool wrote = false;
+        var reasoning = new StringBuilder();
+        void Think(string text)
+        {
+            reasoning.Append(text);
+            reasoningDelta?.Invoke(text);
+        }
         void Write(string text)
         {
             wrote = true;
             delta(text);
         }
-        try { return Last = await GenerateAsync(_worker!, active, prefs, system, history, input, Write, cancel); }
+        async Task<Generation> Generate(ActiveModel loaded, Preferences settings)
+        {
+            try
+            {
+                return await GenerateAsync(_worker!, loaded, settings, system, history, input, Write, cancel, json,
+                    reasoningBudget: json || partialReply is not null ? 0 : 256, partialReply, Think);
+            }
+            catch (Exception error) when ((error is EmptyReply or ReasoningLimit) && !wrote && !cancel.IsCancellationRequested)
+            {
+                emit("stage", new { text = partialReply is not null ? "Checking a new continuation." :
+                    "Switching the model to a direct answer." });
+                try
+                {
+                    return await GenerateAsync(_worker!, loaded, settings, system, history, input, Write, cancel, json,
+                        reasoningBudget: json ? 48 : 0, partialReply, Think);
+                }
+                catch (Exception retryError) when (retryError is EmptyReply or ReasoningLimit)
+                {
+                    throw new UserError(partialReply is not null
+                        ? "The model did not return a usable continuation. Your original reply is still saved."
+                        : $"The model could not produce an answer with its {loaded.Context:N0}-token context. Try a shorter task or a model that can load a larger context on this PC.");
+                }
+            }
+        }
+        try { return Last = (await Generate(active, prefs)) with { Reasoning = reasoning.Length > 0 ? reasoning.ToString() : null }; }
         catch (Exception e) when (!wrote && !cancel.IsCancellationRequested && e is HttpRequestException or IOException)
         {
-            var retry = prefs with { Context = Math.Min(active.Context, 1024), Backend = active.Backend, Performance = "balanced" };
+            var retry = prefs with { Context = prefs.Context, MaxTokens = prefs.Context == 0 ? Math.Min(prefs.MaxTokens, 1024) : prefs.MaxTokens,
+                Backend = active.Backend, Performance = "eco" };
             Clear();
             emit("stage", new { text = "The engine stopped. Recovering with a lighter runtime." });
             active = await LoadInternalAsync(model, retry, cancel);
-            return Last = await GenerateAsync(_worker!, active, retry, system, history, input, Write, cancel);
+            return Last = (await Generate(active, retry)) with { Reasoning = reasoning.Length > 0 ? reasoning.ToString() : null };
         }
     });
 
     private sealed record Message(string Role, string Content);
+    private sealed class EmptyReply : Exception;
+    private sealed class ReasoningLimit : Exception;
     private static readonly object Template = new { enable_thinking = false };
 
     private static async Task<Generation> GenerateAsync(Worker worker, ActiveModel active, Preferences prefs, string system,
-        Turn[] history, string input, Action<string> delta, CancellationToken cancel)
+        Turn[] history, string input, Action<string> delta, CancellationToken cancel, bool json, int? reasoningBudget,
+        string? partialReply, Action<string> reasoningDelta)
     {
         using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         var watch = Stopwatch.StartNew();
-        bounded.CancelAfter(TimeSpan.FromMinutes(12));
+        bounded.CancelAfter(TimeSpan.FromMinutes(json ? 12 : 45));
         cancel = bounded.Token;
-        int max = Math.Clamp(Math.Min(prefs.MaxTokens, active.Context / 2), 32, 8192);
+        int requested = prefs.MaxTokens == 0
+            ? Math.Clamp(active.Context * 3 / 4, 32, Preferences.MaxReplyTokens)
+            : Math.Clamp(prefs.MaxTokens, 32, Preferences.MaxReplyTokens);
+        bool continuing = partialReply is not null;
+        var continuation = continuing ? new MarkdownContinuation(partialReply!) : null;
+        int reserve = Math.Min(requested, Math.Max(active.Context / 2, active.Context - 2048));
+        int max;
         var messages = new List<Message> { new("system", system) };
         messages.AddRange(history.TakeLast(80).Select(turn => new Message(turn.Role, turn.Text)));
         messages.Add(new("user", input));
+        if (continuation is not null)
+        {
+            messages.Add(new("assistant", continuation.Prefix));
+            messages.Add(new("user", continuation.Instructions));
+        }
+        int pinned = continuing ? 4 : 2;
         while (true)
         {
-            int tokens = await PromptCountAsync(worker, messages, cancel);
-            if (tokens + max + 12 <= active.Context) break;
-            if (messages.Count <= 2)
+            int tokens = await PromptCountAsync(worker, messages, cancel, json || continuing);
+            int free = active.Context - tokens - 12;
+            if (free >= reserve || messages.Count <= pinned)
             {
-                max = active.Context - tokens - 12;
+                if (continuing && free < reserve && messages[^2].Content.Length > 120)
+                {
+                    // Keep the ending of the reply in context while preserving the full original in storage.
+                    var tail = messages[^2].Content;
+                    int keep = Math.Max(120, tail.Length * 2 / 3);
+                    int start = tail.Length - keep;
+                    if (char.IsLowSurrogate(tail[start])) start++;
+                    messages[^2] = new("assistant", tail[start..]);
+                    continue;
+                }
+                max = Math.Min(free, requested);
                 if (max < 32) throw new UserError("That message exceeds this model's conversation window. Shorten it or increase the context in Settings.");
                 break;
             }
-            messages.RemoveRange(1, Math.Min(2, messages.Count - 2));
+            messages.RemoveRange(1, Math.Min(2, messages.Count - pinned));
         }
 
+        var payload = ChatInput(messages, json || continuing);
+        payload["reasoning_format"] = "deepseek";
+        payload["stream"] = true;
+        payload["stream_options"] = new { include_usage = true };
+        payload["max_tokens"] = max;
+        payload["temperature"] = Math.Clamp(prefs.Temperature, 0, 2);
+        payload["timings_per_token"] = true;
+        payload["cache_prompt"] = true;
+        if (continuing)
+            payload["response_format"] = new { type = "json_object", schema = new
+            {
+                type = "object", properties = new { text = new { type = "string" } }, required = new[] { "text" },
+                additionalProperties = false
+            } };
+        else if (json) payload["response_format"] = new { type = "json_object" };
+        if (reasoningBudget is { } budget) payload["reasoning_budget_tokens"] = budget;
+        if (reasoningBudget == 0) payload["reasoning_effort"] = "none";
         using var request = new HttpRequestMessage(HttpMethod.Post, "v1/chat/completions")
         {
-            Content = JsonContent.Create(new
-            {
-                messages, stream = true, stream_options = new { include_usage = true },
-                max_tokens = max, temperature = Math.Clamp(prefs.Temperature, 0, 2),
-                chat_template_kwargs = Template, timings_per_token = true, cache_prompt = true
-            }, options: Json.Web)
+            Content = JsonContent.Create(payload, options: Json.Web)
         };
         using var response = await worker.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel);
         if (!response.IsSuccessStatusCode)
@@ -329,10 +440,43 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
         using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(cancel));
         var answer = new StringBuilder();
         var chunks = new StringBuilder();
+        var thoughtChunks = new StringBuilder();
+        var reasoningWatch = new StringBuilder();
+        int lastChecked = 0;
         long lastUpdate = 0;
+        long lastThought = 0;
         double promptRate = 0, outputRate = 0, first = 0;
         int generated = 0, promptTokens = 0;
+        string? finishReason = null;
         bool done = false;
+        var channels = new ReplyChannels(chunk =>
+        {
+            if (first == 0) first = watch.Elapsed.TotalSeconds;
+            answer.Append(chunk);
+            if (continuing) return;
+            chunks.Append(chunk);
+            if (lastUpdate != 0 && watch.ElapsedMilliseconds - lastUpdate < 55) return;
+            delta(chunks.ToString());
+            chunks.Clear();
+            lastUpdate = Math.Max(1, watch.ElapsedMilliseconds);
+        }, chunk =>
+        {
+            if (answer.Length == 0)
+            {
+                reasoningWatch.Append(chunk);
+                if (reasoningWatch.Length >= 2600) throw new ReasoningLimit();
+                if (reasoningWatch.Length - lastChecked >= 64)
+                {
+                    lastChecked = reasoningWatch.Length;
+                    if (RepeatingReasoning(reasoningWatch.ToString())) throw new ReasoningLimit();
+                }
+            }
+            thoughtChunks.Append(chunk);
+            if (lastThought != 0 && watch.ElapsedMilliseconds - lastThought < 55) return;
+            reasoningDelta(thoughtChunks.ToString());
+            thoughtChunks.Clear();
+            lastThought = Math.Max(1, watch.ElapsedMilliseconds);
+        });
         while (await reader.ReadLineAsync(cancel) is { } line)
         {
             if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
@@ -354,33 +498,53 @@ internal sealed class Inference(HardwareProbe probe, Storage store, Action<strin
                 promptTokens = Math.Max(promptTokens, (int)Number(timing, "prompt_n", 0));
             }
             if (!root.TryGetProperty("choices", out var choices) || choices.GetArrayLength() == 0) continue;
-            if (!choices[0].TryGetProperty("delta", out var value) || !value.TryGetProperty("content", out var content)
-                || content.ValueKind != JsonValueKind.String || content.GetString() is not { Length: > 0 } chunk) continue;
-            if (first == 0) first = watch.Elapsed.TotalSeconds;
-            answer.Append(chunk);
-            chunks.Append(chunk);
-            if (lastUpdate == 0 || watch.ElapsedMilliseconds - lastUpdate >= 55)
-            {
-                delta(chunks.ToString());
-                chunks.Clear();
-                lastUpdate = Math.Max(1, watch.ElapsedMilliseconds);
-            }
+            if (choices[0].TryGetProperty("finish_reason", out var reason) && reason.ValueKind == JsonValueKind.String)
+                finishReason = reason.GetString();
+            if (!choices[0].TryGetProperty("delta", out var value)) continue;
+            if ((value.TryGetProperty("reasoning_content", out var thought) || value.TryGetProperty("reasoning", out thought))
+                && thought.ValueKind == JsonValueKind.String && thought.GetString() is { Length: > 0 } note)
+                channels.Reasoning(note);
+            if (value.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.String &&
+                content.GetString() is { Length: > 0 } chunk) channels.Content(chunk);
         }
+        channels.Finish();
+        if (thoughtChunks.Length > 0) reasoningDelta(thoughtChunks.ToString());
         if (chunks.Length > 0) delta(chunks.ToString());
         if (!done) throw new IOException("The model connection closed unexpectedly.");
-        if (answer.Length == 0) throw new UserError("The model returned no visible reply. Try another prompt or increase the reply length.");
+        finishReason ??= generated >= max ? "length" : "stop";
+        string? result = answer.ToString();
+        if (continuation is not null)
+            result = MarkdownContinuation.Decode(result, finishReason == "length") is { } decoded
+                ? continuation.ValidatedText(decoded) : null;
+        if (string.IsNullOrWhiteSpace(result)) throw new EmptyReply();
         if (outputRate <= 0 && generated > 0 && watch.Elapsed.TotalSeconds > first)
             outputRate = generated / Math.Max(0.01, watch.Elapsed.TotalSeconds - first);
-        return new(answer.ToString(), outputRate, promptRate, generated, promptTokens, first, watch.Elapsed.TotalSeconds);
+        return new(result, outputRate, promptRate, generated, promptTokens, first, watch.Elapsed.TotalSeconds,
+            finishReason, Context: active.Context, TokenBudget: max);
     }
 
     private static double Number(JsonElement row, string name, double fallback) =>
         row.TryGetProperty(name, out var value) && value.TryGetDouble(out var number) && double.IsFinite(number) ? number : fallback;
 
-    private static async Task<int> PromptCountAsync(Worker worker, List<Message> messages, CancellationToken cancel)
+    internal static bool RepeatingReasoning(string text)
+    {
+        var span = text.AsSpan();
+        for (int size = 48; size <= Math.Min(680, span.Length / 2); size++)
+            if (span[^size..].SequenceEqual(span.Slice(span.Length - size * 2, size))) return true;
+        return false;
+    }
+
+    private static Dictionary<string, object> ChatInput(List<Message> messages, bool json)
+    {
+        var input = new Dictionary<string, object> { ["messages"] = messages, ["chat_template_kwargs"] = Template };
+        if (json) input["reasoning_effort"] = "none";
+        return input;
+    }
+
+    private static async Task<int> PromptCountAsync(Worker worker, List<Message> messages, CancellationToken cancel, bool json)
     {
         using var template = await worker.Client.PostAsJsonAsync("apply-template",
-            new { messages, chat_template_kwargs = Template }, Json.Web, cancel);
+            ChatInput(messages, json), Json.Web, cancel);
         if (!template.IsSuccessStatusCode) return messages.Sum(message => message.Content.Length + 12);
         using var formatted = await JsonDocument.ParseAsync(await template.Content.ReadAsStreamAsync(cancel), cancellationToken: cancel);
         if (!formatted.RootElement.TryGetProperty("prompt", out var prompt)) return messages.Sum(message => message.Content.Length + 12);

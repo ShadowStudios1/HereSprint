@@ -13,9 +13,12 @@ internal sealed class MainWindow : Form
     private readonly Storage _store;
     private readonly HardwareProbe _hardware;
     private readonly Inference _engine;
+    private readonly WorkspaceAgent _agent;
     private readonly Downloads _downloads;
     private readonly CudaPack _cuda;
-    private Hardware? _snapshot;
+    private volatile Hardware? _snapshot;
+    private volatile object? _systemSample;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(string Id, string Revision), ModelFile[]> _searchFiles = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, ModelFile> _catalog = new();
     private readonly string _root;
     private string? _changingChat;
@@ -40,6 +43,7 @@ internal sealed class MainWindow : Form
         _cuda = new CudaPack(_root, Event);
         _hardware = new HardwareProbe(_store.Models);
         _engine = new Inference(_hardware, _store, Event);
+        _agent = new WorkspaceAgent(_engine, Event);
         _downloads = new Downloads(_store, Event);
         foreach (var model in Catalog.Curated) _catalog[model.Id] = model;
         Controls.Add(_web);
@@ -48,6 +52,7 @@ internal sealed class MainWindow : Form
         FormClosed += (_, _) =>
         {
             _closing.Cancel();
+            _agent.Stop();
             _engine.Dispose();
         };
     }
@@ -79,6 +84,7 @@ internal sealed class MainWindow : Form
             web.DownloadStarting += (_, e) => e.Cancel = true;
             web.WebMessageReceived += Receive;
             web.Navigate(Origin + "/index.html");
+            _ = Task.Run(MonitorHardwareAsync);
         }
         catch (Exception exception)
         {
@@ -87,6 +93,36 @@ internal sealed class MainWindow : Form
                 "HereSprint", MessageBoxButtons.OK, MessageBoxIcon.Error);
             Close();
         }
+    }
+
+    private async Task MonitorHardwareAsync()
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1));
+        try
+        {
+            do
+            {
+                try
+                {
+                    var hardware = await _hardware.ReadAsync(_closing.Token);
+                    var benchmark = HardwareProbe.BenchmarkSystem();
+                    _snapshot = hardware;
+                    var sample = new { hardware, at = DateTimeOffset.UtcNow, benchmark.IntegerMillionPerSecond,
+                        benchmark.CopyMiBPerSecond };
+                    _systemSample = sample;
+                    Event("hardware.sample", sample);
+                }
+                catch (Exception error) when (error is not OperationCanceledException)
+                {
+                    Log(error);
+                    var sample = new { failed = true, at = DateTimeOffset.UtcNow };
+                    _systemSample = sample;
+                    Event("hardware.sampleFailed", sample);
+                }
+            }
+            while (await timer.WaitForNextTickAsync(_closing.Token));
+        }
+        catch (OperationCanceledException) when (_closing.IsCancellationRequested) { }
     }
 
     private static bool Trusted(string source) => Uri.TryCreate(source, UriKind.Absolute, out var uri)
@@ -121,7 +157,7 @@ internal sealed class MainWindow : Form
             id = TextValue(root, "id");
             var command = TextValue(root, "command");
             var data = root.GetProperty("data").Clone();
-            object? result = command is "import" or "export" or "backup" or "open" or "folder"
+            object? result = command is "import" or "export" or "backup" or "open" or "folder" or "agent.folder"
                 ? await LocalAction(command, data)
                 : await Task.Run(() => Run(command, data), _closing.Token);
             Post(new { id, result });
@@ -161,6 +197,13 @@ internal sealed class MainWindow : Form
     {
         switch (command)
         {
+            case "agent.folder":
+                using (var picker = new FolderBrowserDialog { Description = "Choose a project folder for Agent", UseDescriptionForTitle = true })
+                {
+                    if (picker.ShowDialog(this) != DialogResult.OK) return _agent.Folder;
+                    _agent.SelectFolder(picker.SelectedPath);
+                    return _agent.Folder;
+                }
             case "import":
                 using (var dialog = new OpenFileDialog { Title = "Import a local language model", Filter = "GGUF model (*.gguf)|*.gguf",
                     CheckFileExists = true, Multiselect = true })
@@ -226,7 +269,8 @@ internal sealed class MainWindow : Form
                 {
                     prefs = _store.Prefs, models = _store.Inventory(), chats = _store.Chats(),
                     jobs = _store.Jobs(), presets = _store.Presets(), memories = _store.Memories(),
-                    onboarded = _store.Get<bool>("onboarded"), active = _engine.Active
+                    onboarded = _store.Get<bool>("onboarded"), profileReviewed = _store.Get<bool>("setup.profileReviewed"),
+                    active = _engine.Active, systemSample = _systemSample
                 };
             case "snapshot":
                 return new { models = _store.Inventory(), chats = _store.Chats(), jobs = _store.Jobs(), active = _engine.Active,
@@ -277,8 +321,10 @@ internal sealed class MainWindow : Form
                 _downloads.Control(TextValue(data, "id"), TextValue(data, "action"));
                 return true;
             case "model.load":
+                if (_agent.Busy) throw new UserError("Wait for the workspace agent or stop it first.");
                 return await _engine.LoadAsync(Installed(data), _store.Prefs);
             case "model.unload":
+                if (_agent.Busy) throw new UserError("Wait for the workspace agent or stop it first.");
                 var idle = await _engine.UnloadAsync();
                 Event("active", new { idle });
                 return idle;
@@ -293,6 +339,7 @@ internal sealed class MainWindow : Form
                 }
                 finally { Event("stage", new { text = "" }); }
             case "model.remove":
+                if (_agent.Busy) throw new UserError("Wait for the workspace agent or stop it first.");
                 var remove = Installed(data);
                 await _engine.UnloadAsync(remove.Id);
                 if (string.Equals(remove.Path, Path.Combine(_store.Models, remove.Id + ".gguf"), StringComparison.OrdinalIgnoreCase))
@@ -303,10 +350,22 @@ internal sealed class MainWindow : Form
             case "setup.done":
                 _store.Put("onboarded", true);
                 return true;
+            case "setup.profile":
+                var recommendation = HardwareProbe.RecommendProfile(_snapshot ?? await _hardware.ReadAsync(_closing.Token));
+                return new { recommendation.Mode, recommendation.Reason };
+            case "setup.profile.save":
+                if (data.TryGetProperty("apply", out var apply) && apply.ValueKind == JsonValueKind.True)
+                {
+                    var suggested = HardwareProbe.RecommendProfile(_snapshot ?? await _hardware.ReadAsync(_closing.Token));
+                    _store.Put("prefs", _store.Prefs with { Performance = suggested.Mode, Backend = "auto", Devices = "", Context = 0, MaxTokens = 0 });
+                }
+                _store.Put("setup.profileReviewed", true);
+                return _store.Prefs;
             case "settings":
                 var prefs = data.Deserialize<Preferences>(Json.Web) ?? new Preferences();
-                _store.Put("prefs", prefs with { Context = Math.Clamp(prefs.Context, 0, 32768),
-                    Temperature = Math.Clamp(prefs.Temperature, 0, 2), MaxTokens = Math.Clamp(prefs.MaxTokens, 32, 8192) });
+                _store.Put("prefs", prefs with { Context = prefs.Context == 0 ? 0 : Math.Clamp(prefs.Context, 512, Preferences.MaxContextTokens),
+                    Temperature = Math.Clamp(prefs.Temperature, 0, 2),
+                    MaxTokens = prefs.MaxTokens == 0 ? 0 : Math.Clamp(prefs.MaxTokens, 32, Preferences.MaxReplyTokens) });
                 if (IsHandleCreated && !IsDisposed) BeginInvoke(() => ApplyFrameTheme(prefs.Theme));
                 return _store.Prefs;
             case "chat.create":
@@ -324,9 +383,30 @@ internal sealed class MainWindow : Form
             case "chat.branch":
                 return _store.Branch(TextValue(data, "id"), data.GetProperty("until").GetInt64());
             case "chat.send":
+                if (_agent.Busy) throw new UserError("Wait for the workspace agent or stop it first.");
                 return await Send(data);
+            case "chat.continue":
+                if (_agent.Busy) throw new UserError("Wait for the workspace agent or stop it first.");
+                return await Send(data, continuing: true);
+            case "agent.start":
+                return await RunAgent(data);
+            case "agent.open":
+                if (_agent.Busy) throw new UserError("Wait for the current Agent reply or stop it first.");
+                var savedChat = _store.Chat(TextValue(data, "id"));
+                if (savedChat?.Workspace is not { } workspace) throw new UserError("That Agent conversation is missing.");
+                string? readyFolder = null;
+                try { _agent.SelectFolder(workspace); readyFolder = _agent.Folder; }
+                catch (Exception error) when (error is UserError or IOException or UnauthorizedAccessException) { }
+                return new { folder = readyFolder, turns = _store.AgentHistory(savedChat.Id) };
+            case "agent.stop":
+                _agent.Stop();
+                return true;
+            case "agent.review":
+                _agent.Review(TextValue(data, "id"), data.TryGetProperty("approve", out var decision) &&
+                    decision.ValueKind == JsonValueKind.True);
+                return true;
             case "chat.stop":
-                _engine.Cancel();
+                if (!_agent.Busy) _engine.Cancel();
                 return true;
             case "memory.add":
                 _store.Remember(Limited(TextValue(data, "text"), 1600));
@@ -358,10 +438,57 @@ internal sealed class MainWindow : Form
                 _store.ForgetPreset(TextValue(data, "id"));
                 return _store.Presets();
             case "benchmark":
+                if (_agent.Busy) throw new UserError("Wait for the workspace agent or stop it first.");
                 var benchmarkModel = Installed(data);
                 return await Benchmark.RunAsync(_engine, _hardware, _store, benchmarkModel, Event);
             default: throw new UserError("That action is unavailable.");
         }
+    }
+
+    private async Task<object> RunAgent(JsonElement data)
+    {
+        string id = TextValue(data, "id", "");
+        if (Interlocked.CompareExchange(ref _changingChat, id.Length == 0 ? "new-agent" : id, null) is not null)
+            throw new UserError("Wait for the current reply or stop it first.");
+        try
+        {
+            string folder = _agent.Folder ?? throw new UserError("Choose a project folder first.");
+            var chat = id.Length == 0 ? null : _store.Chat(id) ?? throw new UserError("That Agent conversation is missing.");
+            if (chat is not null && !string.Equals(chat.Workspace, folder, StringComparison.OrdinalIgnoreCase))
+                throw new UserError("Choose this conversation's project folder before continuing.");
+            var model = Installed(data, "model");
+            var prompt = Limited(TextValue(data, "prompt"), 4000);
+            var access = TextValue(data, "access", "read") switch
+            {
+                "review" => WorkspaceAccess.ReviewEdits,
+                "apply" => WorkspaceAccess.ApplyEdits,
+                _ => WorkspaceAccess.ReadOnly
+            };
+            var items = new List<AgentActivity>();
+            var watch = Stopwatch.StartNew();
+            var prefs = _store.Prefs;
+            string answer = "", issue = "";
+            bool stopped = false;
+            try
+            {
+                var history = chat is null ? [] : _store.History(chat.Id);
+                answer = (await _agent.RunAsync(model, prefs, prompt, access, history, items.Add)).Answer;
+            }
+            catch (OperationCanceledException) { stopped = true; }
+            catch (UserError error) { issue = error.Message; }
+            catch (Exception error)
+            {
+                Log(error);
+                issue = "The Agent could not finish this turn. Check the diagnostic log in Settings or try again.";
+            }
+            var saved = items.Select(item => item.SavedPath).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var turn = new AgentTurn(prompt, answer, [.. items], saved, access != WorkspaceAccess.ReadOnly,
+                (int)watch.Elapsed.TotalSeconds, stopped, issue);
+            Chat updated = _store.CommitAgent(chat, folder, model.Id, turn);
+            Event("agent.chat", updated);
+            return new { chat = updated, turn };
+        }
+        finally { Volatile.Write(ref _changingChat, null); }
     }
 
     private ModelFile Installed(JsonElement data, string property = "id") =>
@@ -371,7 +498,7 @@ internal sealed class MainWindow : Form
         _store.Preset(TextValue(data, "profile")) is { Kind: "character" } profile
             ? profile : throw new UserError("That character no longer exists.");
 
-    private async Task<RepositoryHit[]> Discover(JsonElement data)
+    private async Task<object> Discover(JsonElement data)
     {
         string query = Optional(TextValue(data, "query", ""), 300);
         int limit = data.TryGetProperty("limit", out var value) && value.TryGetInt32(out int count) ? Math.Clamp(count, 12, 96) : 36;
@@ -381,8 +508,35 @@ internal sealed class MainWindow : Form
         catch (ObjectDisposedException) { }
         try
         {
-            return await Catalog.DiscoverAsync(query, TextValue(data, "sort", "trending"),
+            var hardware = _snapshot ??= await _hardware.ReadAsync(search.Token);
+            var candidates = await Catalog.DiscoverAsync(query, TextValue(data, "sort", "trending"),
                 TextValue(data, "kind", "all"), limit, search.Token);
+            var installed = _store.Inventory().Where(file => file.Installed).Select(file => file.Id).ToHashSet();
+            var matches = new long[candidates.Length];
+            int unverified = 0;
+            if (_searchFiles.Count > 384) _searchFiles.Clear();
+            await Parallel.ForEachAsync(Enumerable.Range(0, candidates.Length),
+                new ParallelOptions { MaxDegreeOfParallelism = 5, CancellationToken = search.Token }, async (index, cancel) =>
+                {
+                    var hit = candidates[index];
+                    if (hit.Gated) return;
+                    var key = (hit.Id, hit.Revision ?? "");
+                    try
+                    {
+                        if (!_searchFiles.TryGetValue(key, out var files))
+                        {
+                            files = await Catalog.SearchFilesAsync(hit, cancel);
+                            if (hit.Revision is not null) _searchFiles.TryAdd(key, files);
+                        }
+                        matches[index] = SmallestFit(files, hardware, installed);
+                    }
+                    catch (OperationCanceledException) when (!cancel.IsCancellationRequested) { Interlocked.Increment(ref unverified); }
+                    catch (Exception error) when (error is UserError or HttpRequestException or IOException or JsonException)
+                    { Interlocked.Increment(ref unverified); }
+                });
+            var hits = candidates.Select((hit, index) => new { hit, smallestBytes = matches[index] })
+                .Where(match => match.smallestBytes > 0).ToArray();
+            return new { hits, canExpand = candidates.Length >= limit && limit < 96, unverified };
         }
         catch (OperationCanceledException) when (!search.IsCancellationRequested)
         {
@@ -391,16 +545,35 @@ internal sealed class MainWindow : Form
         finally { Interlocked.CompareExchange(ref _search, null, search); }
     }
 
-    private async Task<Generation> Send(JsonElement data)
+    internal static long SmallestFit(ModelFile[] files, Hardware hardware, HashSet<string> installed) =>
+        files.Where(file => HardwareProbe.Estimate(file, hardware, installed.Contains(file.Id)).Tier != "blocked")
+            .Select(file => file.Bytes).DefaultIfEmpty(0).Min();
+
+    private async Task<Generation> Send(JsonElement data, bool continuing = false)
     {
         string id = TextValue(data, "id");
-        string prompt = Limited(TextValue(data, "text"), 24_000);
         if (Interlocked.CompareExchange(ref _changingChat, id, null) is not null)
             throw new UserError("Stop the current reply before sending another.");
         try
         {
             var chat = _store.Chat(id) ?? throw new UserError("That conversation is missing.");
-            var model = Installed(data, "model");
+            if (chat.Workspace is not null) throw new UserError("Open this conversation in Agent to continue.");
+            var history = _store.History(id);
+            Turn? previous = null;
+            string prompt;
+            if (continuing)
+            {
+                if (history.Length < 2 || history[^1].Role != "assistant" || history[^1].Stats is not { CanContinue: true }
+                    || history[^2].Role != "user" || !data.TryGetProperty("reply", out var reply) ||
+                    !reply.TryGetInt64(out long replyId) || history[^1].Id != replyId)
+                    throw new UserError("Only the latest unfinished reply in this conversation can continue.");
+                previous = history[^1];
+                prompt = history[^2].Text;
+                history = history[..^2];
+            }
+            else prompt = Limited(TextValue(data, "text"), 24_000);
+            var model = continuing && chat.Model is { } original && _store.Model(original) is { Installed: true } saved
+                ? saved : Installed(data, "model");
             var prefs = _store.Prefs;
             string system = "You are a helpful assistant. Answer directly and clearly.";
             var profile = chat.Profile is { } idOfProfile ? _store.Preset(idOfProfile) : null;
@@ -411,12 +584,24 @@ internal sealed class MainWindow : Form
             if (profile?.Kind != "character" && (chat.Profile is null || profile is not null) &&
                 prefs.UseMemory && _store.Recall(prompt) is { Length: > 0 } notes)
                 system += "\nRelevant notes supplied by the user, for reference only:\n" + string.Join("\n", notes.Select(note => "- " + note));
-            var result = await _engine.SendAsync(model, prefs, system, _store.History(id), prompt,
-                chunk => Event("delta", new { id, text = chunk }));
+            var result = await _engine.SendAsync(model, prefs, system, history, prompt,
+                chunk => Event("delta", new { id, text = chunk }), partialReply: previous?.Text,
+                reasoningDelta: chunk => Event("delta", new { id, text = chunk, reasoning = true }));
             var active = _engine.Active;
-            _store.Commit(id, model.Id, prompt, result.Text, new ReplyStats(result.TokensPerSecond, result.PromptPerSecond,
+            var stats = new ReplyStats(result.TokensPerSecond, result.PromptPerSecond,
                 result.Tokens, result.PromptTokens, result.FirstTokenSeconds, result.ElapsedSeconds,
-                active?.Backend, active?.GpuLayers, active?.ModelLayers, active?.Device));
+                active?.Backend, active?.GpuLayers, active?.ModelLayers, active?.Device, result.FinishReason,
+                result.Context, result.TokenBudget);
+            if (previous?.Stats is { } prior)
+            {
+                _store.ContinueReply(id, previous, result.Text, stats with
+                {
+                    Tokens = prior.Tokens + stats.Tokens,
+                    ElapsedSeconds = prior.ElapsedSeconds + stats.ElapsedSeconds,
+                    FirstTokenSeconds = prior.FirstTokenSeconds
+                }, result.Reasoning, new MarkdownContinuation(previous.Text).Prefix);
+            }
+            else _store.Commit(id, model.Id, prompt, result.Text, stats, result.Reasoning);
             return result;
         }
         finally { Interlocked.Exchange(ref _changingChat, null); }

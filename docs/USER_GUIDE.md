@@ -7,7 +7,21 @@
 3. Select **Install selected**. The first model to finish is checked and loaded, then chat opens. Additional downloads stay queued.
 4. Use the model picker below the chat box to switch. Enter sends your message and Shift+Enter inserts a line break.
 
-Open **Model library → Hugging Face** to see live results. Search by model name, filter to **Uncensored** or **Standard**, or paste a repository link. **Choose GGUF** shows individual quantizations, exact filenames, download sizes, and hardware-fit estimates. Select one or more files and choose **Install selected**. Uncensored labels reflect repository names and publisher tags. Downloads can pause and resume, and the app checks size and SHA-256 before putting a file into the installed inventory. After a restart, any interrupted job is paused until resumed.
+Open **Model library → Hugging Face** to see live results. Search by model name or filter to **Uncensored** or **Standard**. Search results include repositories with at least one verified single-file GGUF that fits the detected memory and storage estimate. **Choose GGUF** opens the fitted variants and their exact sizes. Paste a repository link to check that repository directly. Select one or more files and choose **Install selected**. Uncensored labels reflect repository names and publisher tags. Downloads can pause and resume, and the app checks size and SHA-256 before putting a file into the installed inventory. After a restart, any interrupted job is paused until resumed.
+
+Large model downloads can use eight concurrent HTTP ranges when supported by the provider and there is room to assemble the file. Pausing keeps the completed bytes. HereSprint checks the assembled model against the publisher's checksum before installing it. Minimizing or switching away from the app does not change the download schedule. Keep HereSprint running to continue downloading.
+
+## Workspace Agent
+
+Open **Agent** below **Chat**. Choose a project folder and an installed model in the composer. **Review edits** lets the model propose new or updated files. Review the contents and select **Create file** or **Apply edit** to save the change. Approval also creates any parent folders shown in the review. **Read only** allows listing and reading supported project files. Expand the activity under each message to see tool results. The reply lists the files the app saved. Use **New chat** to clear the conversation and its context.
+
+Agent works by asking the local model for structured actions. A model with no native tool interface can still use the actions if it follows that format. Results depend on the model. Runs are limited to ten steps and local file tools.
+
+Choose **Apply project edits automatically** to save supported file changes inside the selected folder without a prompt for each edit. The Agent chat reports saved files as they are written. Switching to another folder resets access to **Review edits**.
+
+Completed and interrupted Agent turns appear under **Recent chats** with an **Agent** tag. Select a tagged conversation to reopen it, including its tool activity and saved-file records. Reopening a project starts in **Review edits**.
+
+Hover over a recent conversation or tab into its row to reveal Rename and Delete. Fenced code in chat and Agent answers has syntax coloring and its own **Copy code** button.
 
 ## Characters
 
@@ -21,12 +35,18 @@ Choose **Settings → Performance mode → Performance** to prioritize GPU offlo
 
 Replies format Markdown as they stream. The conversation stays where you are reading unless you choose **Jump to latest**. Completed replies show measured generation speed, token count, first-text latency, total time, and backend. GPU layer counts appear when reported by the engine.
 
+If the latest reply reaches the token limit, select **Continue response** to add a validated continuation to the same message. If generation stopped inside a Markdown table row, the app asks the model to replace that row before adding further rows. Some older replies that reached 512 tokens can also continue.
+
+In **Settings**, **Conversation window** in Automatic mode adapts to detected memory and the model's supported context. Choosing a fixed window requests that exact size. **Automatic reply length** adapts the generation limit to the loaded context. A manual reply length sets an upper limit, with the prompt and history sharing the same window. Performance reports the active context and capped replies show their generation budget.
+
+When a local model returns a reasoning trace, expand **Model thinking** above the reply to read it. The section starts collapsed. The answer and its copy button use the model's final text.
+
 **Model library → Recommended for this PC** includes a dedicated uncensored section and checks for recently updated Hugging Face GGUF files that fit the detected memory and storage. Curated choices are still available when the live catalog is unavailable.
 
-The default profile is Balanced. **Performance** shows detected hardware, engine details, and the last measured speed. Run **Compare backends** for a local timing using the same prompt on each detected backend. The results can inform automatic backend choice for small models in Balanced mode. Manual controls are under **Settings**. Choose a smaller model or context if the app reports limited resources.
+The first launch offers a recommended profile based on the PC. **Performance** shows the active profile, CPU threads, batch size, and detected GPU offload. While the app is open, it refreshes available RAM, VRAM and storage and runs short CPU and memory-copy benchmarks every minute. Run **Compare backends** to time the same prompt on each detected backend. The results can inform automatic backend choice for small models in Balanced mode.
 
 Use Tab and Shift+Tab to move through controls. Ctrl+N opens a new chat. Light theme and a reduced-motion override are in Settings.
 
 ## Local data
 
-Chats and saved memories are kept in `%LOCALAPPDATA%\HereSprint\Data`. Export a chat to Markdown from its toolbar or back up the database in Settings. Model weights are large separate files and are excluded from the database backup. Imported GGUF files stay in the location you chose. Removing an imported model removes its library entry only. The uninstaller leaves your data folder available for reinstall or manual backup.
+Chats and saved memories are kept in `%LOCALAPPDATA%\HereSprint\Data`. Export a chat to Markdown from its toolbar or back up the database in Settings. Model weights are large separate files and are excluded from the database backup. The Windows uninstaller defaults to keeping local data. You can remove chat data, caches, optional acceleration packages, or individual downloaded models. Imported GGUF files stay in the location you chose.

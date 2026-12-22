@@ -73,6 +73,22 @@ internal sealed class Storage
             stats.Transaction = transaction;
             stats.ExecuteNonQuery();
         }
+        if (schema < 4)
+        {
+            using var agent = Command(db, """
+                ALTER TABLE chats ADD COLUMN workspace TEXT;
+                ALTER TABLE messages ADD COLUMN agent TEXT;
+                PRAGMA user_version=4;
+                """);
+            agent.Transaction = transaction;
+            agent.ExecuteNonQuery();
+        }
+        if (schema < 5)
+        {
+            using var reasoning = Command(db, "ALTER TABLE messages ADD COLUMN reasoning TEXT; PRAGMA user_version=5;");
+            reasoning.Transaction = transaction;
+            reasoning.ExecuteNonQuery();
+        }
         transaction.Commit();
     }
 
@@ -142,10 +158,11 @@ internal sealed class Storage
             key, JsonSerializer.Serialize(value, Json.Web));
 
     private static Chat ChatRow(SqliteDataReader row) => new(row.GetString(0), row.GetString(1),
-        row.IsDBNull(2) ? null : row.GetString(2), row.IsDBNull(3) ? null : row.GetString(3), row.GetInt64(4));
+        row.IsDBNull(2) ? null : row.GetString(2), row.IsDBNull(3) ? null : row.GetString(3), row.GetInt64(4),
+        row.IsDBNull(5) ? null : row.GetString(5));
 
-    public Chat[] Chats() => Read("SELECT id,title,model,profile,updated FROM chats ORDER BY updated DESC", ChatRow);
-    public Chat? Chat(string id) => Read("SELECT id,title,model,profile,updated FROM chats WHERE id=$p0", ChatRow, id).FirstOrDefault();
+    public Chat[] Chats() => Read("SELECT id,title,model,profile,updated,workspace FROM chats ORDER BY updated DESC", ChatRow);
+    public Chat? Chat(string id) => Read("SELECT id,title,model,profile,updated,workspace FROM chats WHERE id=$p0", ChatRow, id).FirstOrDefault();
     public Chat Create(string? profile = null)
     {
         var preset = profile is null ? null : Preset(profile) ?? throw new UserError("That profile is no longer available.");
@@ -154,7 +171,7 @@ internal sealed class Storage
         using var db = Open();
         using var transaction = db.BeginTransaction();
         using var command = Command(db, """
-            INSERT INTO chats VALUES($p0,$p1,$p2,$p3,$p4);
+            INSERT INTO chats(id,title,model,profile,updated) VALUES($p0,$p1,$p2,$p3,$p4);
             INSERT INTO messages(chat,role,text) SELECT $p0,'assistant',$p5 WHERE length($p5)>0;
             """, chat.Id, chat.Title, chat.Model, chat.Profile, chat.Updated,
             preset is { Kind: "character", Greeting.Length: > 0 } ? preset.Greeting : "");
@@ -166,35 +183,84 @@ internal sealed class Storage
     public void Rename(string id, string title) => Write("UPDATE chats SET title=$p1 WHERE id=$p0", id, title);
     public void DeleteChat(string id) => Write("DELETE FROM chats WHERE id=$p0", id);
 
-    public Turn[] History(string chat) => Read("SELECT id,role,text,stats FROM messages WHERE chat=$p0 ORDER BY id",
+    public Turn[] History(string chat) => Read("SELECT id,role,text,stats,reasoning FROM messages WHERE chat=$p0 ORDER BY id",
         row => new Turn(row.GetInt64(0), row.GetString(1), row.GetString(2),
-            row.IsDBNull(3) ? null : JsonSerializer.Deserialize<ReplyStats>(row.GetString(3), Json.Web)), chat);
+            row.IsDBNull(3) ? null : JsonSerializer.Deserialize<ReplyStats>(row.GetString(3), Json.Web),
+            row.IsDBNull(4) ? null : row.GetString(4)), chat);
 
-    public void Commit(string chat, string model, string user, string reply, ReplyStats? stats = null)
+    public void Commit(string chat, string model, string user, string reply, ReplyStats? stats = null, string? reasoning = null)
     {
         using var db = Open();
         using var transaction = db.BeginTransaction();
         using var command = Command(db, """
-            INSERT INTO messages(chat,role,text,stats) VALUES($p0,'user',$p1,NULL),($p0,'assistant',$p2,$p6);
+            INSERT INTO messages(chat,role,text,stats,reasoning) VALUES($p0,'user',$p1,NULL,NULL),($p0,'assistant',$p2,$p6,$p7);
             UPDATE chats SET model=$p3,updated=$p4,title=CASE WHEN title='New chat' THEN $p5 ELSE title END WHERE id=$p0;
             """, chat, user, reply, model, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             string.Join(' ', user.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Take(9)),
-            stats is null ? null : JsonSerializer.Serialize(stats, Json.Web));
+            stats is null ? null : JsonSerializer.Serialize(stats, Json.Web), reasoning);
         command.Transaction = transaction;
         command.ExecuteNonQuery();
         transaction.Commit();
     }
 
+    public void ContinueReply(string chat, Turn previous, string extra, ReplyStats stats, string? extraReasoning = null,
+        string? retainedPrefix = null)
+    {
+        using var db = Open();
+        using var transaction = db.BeginTransaction();
+        using var command = Command(db, """
+            UPDATE messages SET text=$p3,stats=$p4,reasoning=$p5
+            WHERE chat=$p0 AND id=$p1 AND role='assistant' AND text=$p2
+                AND id=(SELECT MAX(id) FROM messages WHERE chat=$p0);
+            """, chat, previous.Id, previous.Text, (retainedPrefix ?? previous.Text) + extra, JsonSerializer.Serialize(stats, Json.Web),
+            extraReasoning is null ? previous.Reasoning :
+                string.IsNullOrEmpty(previous.Reasoning) ? extraReasoning : previous.Reasoning + "\n\n" + extraReasoning);
+        command.Transaction = transaction;
+        if (command.ExecuteNonQuery() != 1) throw new UserError("This reply has changed. Reopen the conversation and try again.");
+        using var touch = Command(db, "UPDATE chats SET updated=$p1 WHERE id=$p0", chat, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        touch.Transaction = transaction;
+        touch.ExecuteNonQuery();
+        transaction.Commit();
+    }
+
+    public Chat CommitAgent(Chat? existing, string workspace, string model, AgentTurn turn)
+    {
+        var chat = existing ?? new Chat(Guid.NewGuid().ToString("N"),
+            string.Join(' ', turn.Prompt.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Take(9)),
+            model, null, 0, workspace);
+        chat = chat with { Model = model, Updated = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
+        using var db = Open();
+        using var transaction = db.BeginTransaction();
+        using var command = Command(db, """
+            INSERT INTO chats(id,title,model,updated,workspace) VALUES($p0,$p1,$p2,$p3,$p4)
+            ON CONFLICT(id) DO UPDATE SET model=excluded.model,updated=excluded.updated;
+            INSERT INTO messages(chat,role,text,agent) VALUES($p0,'user',$p5,NULL),($p0,'assistant',$p6,$p7);
+            """, chat.Id, chat.Title, model, chat.Updated, workspace, turn.Prompt,
+            string.Join("\n\n", new[] { turn.Answer, turn.Error, turn.Stopped ? "Task stopped." : "",
+                turn.SavedFiles.Length > 0 ? "Saved files: " + string.Join(", ", turn.SavedFiles) : "" }.Where(text => text.Length > 0)),
+            JsonSerializer.Serialize(turn, Json.Web));
+        command.Transaction = transaction;
+        command.ExecuteNonQuery();
+        transaction.Commit();
+        return chat;
+    }
+
+    public AgentTurn[] AgentHistory(string id) => Read(
+        "SELECT agent FROM messages WHERE chat=$p0 AND agent IS NOT NULL ORDER BY id",
+        row => JsonSerializer.Deserialize<AgentTurn>(row.GetString(0), Json.Web)!, id);
+
     public Chat Branch(string source, long until)
     {
         var original = Chat(source) ?? throw new UserError("That conversation is missing.");
+        if (original.Workspace is not null) throw new UserError("Start a new Agent chat to work on a separate task.");
         var result = original with { Id = Guid.NewGuid().ToString("N"), Title = original.Title + " (branch)",
             Updated = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
         using var db = Open();
         using var transaction = db.BeginTransaction();
         using var command = Command(db, """
-            INSERT INTO chats VALUES($p0,$p1,$p2,$p3,$p4);
-            INSERT INTO messages(chat,role,text,stats) SELECT $p0,role,text,stats FROM messages WHERE chat=$p5 AND id<=$p6 ORDER BY id;
+            INSERT INTO chats(id,title,model,profile,updated) VALUES($p0,$p1,$p2,$p3,$p4);
+            INSERT INTO messages(chat,role,text,stats,reasoning)
+                SELECT $p0,role,text,stats,reasoning FROM messages WHERE chat=$p5 AND id<=$p6 ORDER BY id;
             """, result.Id, result.Title, result.Model, result.Profile, result.Updated, source, until);
         command.Transaction = transaction;
         command.ExecuteNonQuery();

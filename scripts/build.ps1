@@ -7,7 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $project '.build'
-$release = Join-Path $project 'release'
+$release = Join-Path $project 'release/v0.1.0'
 New-Item -ItemType Directory -Force -Path $build,$release | Out-Null
 
 function Assert-Exited([string]$step) {
@@ -92,6 +92,7 @@ try {
     Assert-Exited 'Fetching the upstream license'
     Copy-Item -LiteralPath $llamaLicense -Destination $notices
     Copy-Item -LiteralPath 'docs/THIRD_PARTY.md' -Destination $notices
+    Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $notices 'HereSprint-LICENSE.txt')
     Get-ChildItem -LiteralPath 'node_modules' -Recurse -File | Where-Object { $_.Name -match '^(?:LICEN[CS]E|COPYING|NOTICE)(?:\.|$)' } |
         ForEach-Object {
             $name = [IO.Path]::GetRelativePath((Join-Path $project 'node_modules'), $_.FullName)
@@ -117,12 +118,12 @@ try {
     }
     $commands | Set-Content -LiteralPath $uninstall -Encoding utf8
     $suffix = if ($IncludeCuda) { '-CUDA' } else { '' }
-    $setup = Join-Path $release "HereSprint-0.3.0-windows-x64$suffix-setup.exe"
+    $setup = Join-Path $release "HereSprint-0.1.0-windows-x64$suffix-setup.exe"
     & $compiler /V3 "/DPAYLOAD=$payload" "/DSETUP=$setup" "/DWEBVIEW=$webview" "/DVCREDIST=$vc" "/DUNINSTALL_FILES=$uninstall" "/DAPPICON=$(Join-Path $project 'native/HereSprint.ico')" 'installer/HereSprint.nsi'
     Assert-Exited 'Building the installer'
 
     if ($Portable) {
-        $zip = Join-Path $release "HereSprint-0.3.0-windows-x64$suffix-portable.zip"
+        $zip = Join-Path $release "HereSprint-0.1.0-windows-x64$suffix-portable.zip"
         [System.IO.Compression.ZipFile]::CreateFromDirectory($payload, "$zip.incoming", [System.IO.Compression.CompressionLevel]::Fastest, $false)
         Move-Item -LiteralPath "$zip.incoming" -Destination $zip -Force
     }

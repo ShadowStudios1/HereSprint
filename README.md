@@ -1,20 +1,53 @@
+<picture><img src="app/brand.png" alt="HereSprint icon" width="72" height="72"></picture>
+
 # HereSprint
 
-HereSprint is a Windows desktop app for running and chatting with local language models. The setup wizard checks your PC, recommends GGUF downloads, and opens chat after the first selected model loads.
+Run local AI on Windows. Find a model that fits your hardware, chat with it, and work on files in a project you choose.
+
+[![Release](https://img.shields.io/github/v/release/ShadowStudios1/HereSprint)](https://github.com/ShadowStudios1/HereSprint/releases/latest)
+[![Platform](https://img.shields.io/badge/Windows-x64-2376bd)](https://github.com/ShadowStudios1/HereSprint/releases/latest)
+[![License](https://img.shields.io/badge/license-MIT-47a376)](LICENSE)
+[![Contributions welcome](https://img.shields.io/badge/contributions-welcome-6048b3)](CONTRIBUTING.md)
+
+[**Download HereSprint**](https://github.com/ShadowStudios1/HereSprint/releases/latest) · [User guide](docs/USER_GUIDE.md) · [Contribute](CONTRIBUTING.md)
+
+## See it in action
+
+Screenshots show demo data in the app.
+
+![HereSprint chat showing a formatted local model reply and generation metrics](docs/screenshots/chat.png)
+
+<details>
+<summary>First launch and performance</summary>
+
+![First-launch window with hardware-based recommendations](docs/screenshots/setup.png)
+
+![Performance screen showing the active backend and engine settings](docs/screenshots/performance.png)
+
+</details>
+
+## What you can do
+
+- **Find a model** with live Hugging Face search, GGUF size checks, and hardware-fit estimates before downloading.
+- **Chat locally** with Markdown, copyable code, a collapsible model reasoning panel, and reply speed metrics.
+- **Continue a capped reply** in the same message with checks for malformed output and interrupted tables.
+- **Work on a project** with local list, read, and file editing tools. Choose read-only, review each edit, or apply edits automatically in the selected folder.
+- **Tune performance** with CPU, Vulkan, or optional NVIDIA CUDA, plus Eco, Balanced, Performance, and Quality profiles.
 
 ## Install
 
-Open the Windows x64 setup executable in `release/`. Setup installs per user and creates a Start menu shortcut. Windows 11 x64 was used for verification. Windows 10 22H2 x64 is a target and has not been exercised on a separate machine. The portable ZIP contains the same app. To keep portable data next to the executable, launch it with `--portable` from a writable folder.
+Download the Windows x64 setup file from [the latest release](https://github.com/ShadowStudios1/HereSprint/releases/latest). Setup installs for the current user and adds a Start menu shortcut. The portable ZIP contains the same app. Use `--portable` to keep its data beside the executable.
 
-On first launch, choose one or more models. The starter model is useful on PCs without a dedicated graphics card. The library can also search Hugging Face or import a single-file GGUF you already have. Model weights are downloaded separately from setup.
+The first launch checks your hardware and offers recommended engine settings. Model weights download separately. A compatible small GGUF can run on the CPU. Larger models and longer conversations depend on available memory, drivers, and the model.
 
-## Source
+The uninstaller lets you keep local data, remove it, or select individual downloaded models to delete. Imported files stay at their original paths.
 
-- `app/` contains the React interface, styles, and native bridge.
-- `native/` contains the Windows host, inference manager, recommendations, downloads, and SQLite storage.
-- `installer/` and `scripts/` contain the reproducible distribution workflow.
-- `docs/` contains the architecture, hardware findings, benchmarks, and user guidance.
+## Build and contribute
 
-Build with [scripts/build.ps1](scripts/build.ps1). Build tools and model test data are kept under ignored paths. A developer build needs .NET 10, Node 22, and the tools bundled with current Windows. End users install the packaged build.
+HereSprint uses React and WebView2 for the interface, .NET and SQLite for the Windows host, and llama.cpp for inference.
 
-See [build instructions](docs/BUILD_GUIDE.md), [measured performance](docs/BENCHMARK_RESULTS.md), and [release coverage](docs/TESTING.md).
+```powershell
+.\scripts\build.ps1 -Portable
+```
+
+Contributions are highly encouraged. Feature ideas, issue reports, documentation fixes, and benchmarks from different hardware are all useful. See the [contribution guide](CONTRIBUTING.md), [build instructions](docs/BUILD_GUIDE.md), and [third-party notices](docs/THIRD_PARTY.md).

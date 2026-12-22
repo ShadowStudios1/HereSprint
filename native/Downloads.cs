@@ -46,7 +46,7 @@ internal sealed class Downloads
             var work = new Work(model);
             _running.Add(model.Id, work);
             var part = Part(model.Id);
-            var job = new Job(model.Id, model, "queued", File.Exists(part) ? new FileInfo(part).Length : 0, model.Bytes);
+            var job = new Job(model.Id, model, "queued", Math.Min(model.Bytes, SegmentedTransfer.Received(part)), model.Bytes);
             try { Update(job); }
             catch { _running.Remove(model.Id); work.Cancel.Dispose(); throw; }
             _ = Task.Run(() => RunAsync(work, job));
@@ -73,6 +73,7 @@ internal sealed class Downloads
             else if (action == "cancel")
             {
                 File.Delete(Part(id));
+                SegmentedTransfer.Clear(Part(id));
                 Update(job with { Status = "cancelled", Received = 0 });
             }
         }
@@ -99,8 +100,20 @@ internal sealed class Downloads
             if (!File.Exists(final))
             {
                 Update(job with { Status = "downloading" });
-                for (int retry = 0; ; retry++)
+                bool segmented = model.Bytes >= SegmentedTransfer.Minimum && !File.Exists(part) &&
+                    HardwareProbe.DiskAvailable(part) >= 2 * model.Bytes - SegmentedTransfer.Received(part) + HardwareProbe.GiB;
+                if (segmented)
                 {
+                    try
+                    {
+                        await SegmentedTransfer.DownloadAsync(Client, Catalog.Url(model), part, model.Bytes,
+                            (received, speed) => Update(job with { Status = "downloading", Received = received, Speed = speed }), cancel);
+                    }
+                    catch (SegmentUnavailable) { SegmentedTransfer.Clear(part); }
+                }
+                for (int retry = 0; !File.Exists(part) || new FileInfo(part).Length != model.Bytes; retry++)
+                {
+                    SegmentedTransfer.Clear(part);
                     try { await TransferAsync(job, part, cancel); break; }
                     catch (Exception ex) when (retry < 3 && ex is HttpRequestException or IOException or TimeoutException)
                     { await Task.Delay(TimeSpan.FromSeconds(1 << retry), cancel); }
@@ -146,7 +159,7 @@ internal sealed class Downloads
             var message = ex is UserError ? ex.Message : ex is UnauthorizedAccessException
                 ? "HereSprint cannot write to its model folder. Check the folder permissions."
                 : "The download stalled or could not be saved. Check your connection and free storage, then resume.";
-            Update(job with { Status = "error", Received = File.Exists(part) ? new FileInfo(part).Length : 0, Error = message });
+            Update(job with { Status = "error", Received = Math.Min(job.Total, SegmentedTransfer.Received(part)), Error = message });
         }
         finally
         {
@@ -159,9 +172,9 @@ internal sealed class Downloads
     {
         lock (_sync)
         {
-            if (work.Remove) File.Delete(part);
+            if (work.Remove) { File.Delete(part); SegmentedTransfer.Clear(part); }
             Update(job with { Status = work.Remove ? "cancelled" : "paused",
-                Received = File.Exists(part) ? new FileInfo(part).Length : 0 });
+                Received = Math.Min(job.Total, SegmentedTransfer.Received(part)) });
         }
     }
 
@@ -185,6 +198,8 @@ internal sealed class Downloads
         {
             if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                 throw new UserError("The publisher did not allow this download. Refresh the model or import an approved copy.");
+            if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                throw new UserError("The provider is rate-limiting downloads. Wait before resuming.");
             if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable && existing > 0)
             { File.Delete(path); throw new IOException("The publisher rejected the saved byte range."); }
             response.EnsureSuccessStatusCode();
@@ -203,11 +218,7 @@ internal sealed class Downloads
             double last = -1;
             while (received < file.Bytes)
             {
-                using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-                idle.CancelAfter(TimeSpan.FromSeconds(35));
-                int size;
-                try { size = await inStream.ReadAsync(buffer, idle.Token); }
-                catch (OperationCanceledException) when (!cancel.IsCancellationRequested) { throw new TimeoutException(); }
+                int size = await ReadChunkAsync(inStream, buffer, cancel);
                 if (size == 0) break;
                 if (received + size > file.Bytes) throw new UserError("The publisher sent a file with the wrong size.");
                 await output.WriteAsync(buffer.AsMemory(0, size), cancel);
@@ -222,6 +233,14 @@ internal sealed class Downloads
             if (received != file.Bytes) throw new IOException("The connection ended before all bytes arrived.");
             await output.FlushAsync(cancel);
         }
+    }
+
+    internal static async Task<int> ReadChunkAsync(Stream input, Memory<byte> buffer, CancellationToken cancel)
+    {
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        idle.CancelAfter(TimeSpan.FromSeconds(35));
+        try { return await input.ReadAsync(buffer, idle.Token); }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested) { throw new TimeoutException(); }
     }
 
     public static void ValidateGguf(string path)
